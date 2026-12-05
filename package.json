@@ -8,6 +8,7 @@
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
     "serve": "node scripts/serve.mjs docs 8080",
+    "package": "node scripts/build.mjs && node scripts/package.mjs",
     "test": "node tests/run_corpus.js --neutral",
     "check:opencv": "node tests/check_opencv.js"
   },

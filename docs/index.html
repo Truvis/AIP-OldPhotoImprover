@@ -86,11 +86,11 @@ h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01e
 .well{position:relative;width:100%;height:min(66vh,760px);min-height:320px;display:grid;place-items:center;touch-action:none}
 .mount{position:relative;margin:0;line-height:0;box-shadow:0 2px 0 rgba(0,0,0,.35),0 14px 34px rgba(0,0,0,.5);--c:clamp(20px,3vw,36px)}
 .mount canvas{display:block;background:#efe8d6}
-.mount i{position:absolute;width:var(--c);height:var(--c);background:linear-gradient(135deg,var(--corner-a),var(--corner-b));filter:drop-shadow(0 1px 1.4px rgba(0,0,0,.6));pointer-events:none}
-.mount .tl{top:-4px;left:-4px;clip-path:polygon(0 0,100% 0,0 100%)}
-.mount .tr{top:-4px;right:-4px;clip-path:polygon(0 0,100% 0,100% 100%)}
-.mount .br{bottom:-4px;right:-4px;clip-path:polygon(100% 0,100% 100%,0 100%)}
-.mount .bl{bottom:-4px;left:-4px;clip-path:polygon(0 0,100% 100%,0 100%)}
+.mount i,.credits > i{position:absolute;width:var(--c);height:var(--c);background:linear-gradient(135deg,var(--corner-a),var(--corner-b));filter:drop-shadow(0 1px 1.4px rgba(0,0,0,.6));pointer-events:none}
+.mount .tl,.credits > .tl{top:-4px;left:-4px;clip-path:polygon(0 0,100% 0,0 100%)}
+.mount .tr,.credits > .tr{top:-4px;right:-4px;clip-path:polygon(0 0,100% 0,100% 100%)}
+.mount .br,.credits > .br{bottom:-4px;right:-4px;clip-path:polygon(100% 0,100% 100%,0 100%)}
+.mount .bl,.credits > .bl{bottom:-4px;left:-4px;clip-path:polygon(0 0,100% 100%,0 100%)}
 .mount.bare i{display:none}
 /* a new result "develops" like a print in the tray: from pale and flat to full tone */
 .develop{animation:develop .9s ease-out}
@@ -163,8 +163,15 @@ details ul{margin:6px 0 0;padding-left:18px}
 .drop div{border:2px dashed var(--cream);padding:40px 56px;border-radius:4px;font-family:Caveat,cursive;font-size:34px}
 .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--cream);color:#262320;padding:10px 16px;border-radius:3px;max-width:min(92vw,560px);z-index:30;display:none;font-weight:560}
 .toast.on{display:block}
-.foot{padding:0 max(4vw,16px) 28px;color:var(--dim);font-size:13px}
-.foot p{margin:0;max-width:90ch}
+/* ---- credits: a card mounted with the same cream photo corners as the print; the dedication is a handwritten caption */
+.foot{padding:12px max(4vw,16px) 32px}
+.credits{position:relative;max-width:1060px;padding:22px 28px 16px;border:1px solid var(--line);border-radius:2px;background:rgba(48,44,40,.6);--c:18px}
+.credits .dedication{font-family:Caveat,'Segoe Print','Bradley Hand',cursive;font-size:30px;line-height:1.15;margin:0 0 14px;color:var(--cream);overflow-wrap:anywhere}
+.credits-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:4px 44px}
+.credits h2{font-size:15px;margin:0 0 6px;font-weight:680}
+.credits p,.credits li{margin:0 0 6px;color:var(--dim);font-size:14px;line-height:1.5}
+.credits ul{margin:0 0 6px;padding-left:18px}
+.credits a{color:var(--cream);text-underline-offset:2px}
 .sample-note{font-size:13px;color:var(--dim);margin:2px 0 0}
 /* ---- narrow screens stack the desk; reduced motion turns the animations off */
 @media (max-width:960px){.desk{grid-template-columns:minmax(0,1fr);grid-template-areas:'stage' 'album' 'panel'}}
@@ -291,7 +298,32 @@ details ul{margin:6px 0 0;padding-left:18px}
 </main>
 
 
-<footer class="foot"><p>Runs entirely in your browser using OpenCV.js (Apache-2.0), UTIF.js (MIT) and pako (MIT and Zlib). Fonts: Hanken Grotesk and Caveat (SIL Open Font License). Nothing is uploaded.</p></footer>
+<!-- Credits: a card mounted on the album page like a print, with the dedication handwritten across the top, then the
+     copyright and contact, and the third-party software, fonts and sample picture inside this page. -->
+<footer class="foot">
+  <section class="credits" aria-label="Copyright and credits">
+    <p class="dedication">This project is dedicated to Grandpa Raymon Valentine.</p>
+    <div class="credits-cols">
+      <div>
+        <h2>Copyright</h2>
+        <p>Copyright &copy; 2026 TRUValue Information Security. All rights reserved.</p>
+        <p>Contact: <a href="mailto:truvis.thornton@truv.is">truvis.thornton@truv.is</a></p>
+        <p>Runs entirely in your browser. Your photos are never uploaded.</p>
+      </div>
+      <div>
+        <h2>Credits</h2>
+        <ul>
+          <li>OpenCV.js (Apache-2.0): all image processing</li>
+          <li>UTIF.js (MIT) and pako (MIT and Zlib): TIFF files</li>
+          <li>Hanken Grotesk and Caveat (SIL Open Font License 1.1): type</li>
+          <li>Sample print: the scikit-image &ldquo;camera&rdquo; picture (CC0, photo by Lav Varshney)</li>
+        </ul>
+        <p>Third-party software and fonts keep their own licences.</p>
+      </div>
+    </div>
+    <i class="tl"></i><i class="tr"></i><i class="br"></i><i class="bl"></i>
+  </section>
+</footer>
 <!-- Full-page drop target while files are dragged in, and the message toast. -->
 <div class="drop" id="drop"><div>Drop to add photos</div></div>
 <div class="toast" id="toast" role="status"></div>
