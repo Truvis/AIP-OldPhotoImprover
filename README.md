@@ -6,6 +6,8 @@ Fixer cleans up photos of old prints, in the browser. Give it a phone photo or a
 print, squares it up, crops away the background and the paper border, removes dust, scratches and newspaper dots, and
 brings back faded colour and tone. Everything runs on your own device; photos are never uploaded.
 
+**Try it: [tools.truv.is/fixer](https://tools.truv.is/fixer/)**
+
 ![A phone photo of a yellowed, dusty print on a dark album page, and the same print after Fixer](assets/readme/hero-before-after.jpg)
 
 **Contents:** [What it does](#what-it-does) · [Use it](#use-it) · [The app](#the-app) · [How it works](#how-it-works) ·
@@ -33,9 +35,9 @@ found. [Where the pictures come from](#where-the-pictures-come-from) explains ho
 
 ## Use it
 
-- **On the web**: once GitHub Pages is switched on for this repository ([below](#publish-it-on-github-pages)), the app
-  is at `https://truvis.github.io/AIP-OldPhotoImprover/`. To keep it as an app that works offline, install it: in
-  Chrome or Edge use the install button in the address bar; on iPhone or iPad use Share, then Add to Home Screen.
+- **On the web**: open the demo at [https://tools.truv.is/fixer/](https://tools.truv.is/fixer/). To keep it as an
+  app that works offline, install it: in Chrome or Edge use the install button in the address bar; on iPhone or iPad
+  use Share, then Add to Home Screen.
 - **As a single file**: download [`docs/index.html`](docs/index.html) and open it in a current Chrome, Edge, Firefox
   or Safari. It works fully offline; installing it as an app needs the hosted version.
 - **On your own web server**: run `npm install` and `npm run package` ([Build from source](#build-from-source)) to
@@ -45,14 +47,15 @@ found. [Where the pictures come from](#where-the-pictures-come-from) explains ho
   files together: on its own, a hosted `index.html` would still ask its server for `sw.js` (offline support) and
   find nothing there.
 
-### Publish it on GitHub Pages
+### Publish your own copy on GitHub Pages
 
 1. In the repository, open **Settings**, then **Pages**. Under **Build and deployment**, set **Source** to
    **Deploy from a branch**, pick the **main** branch and the **/docs** folder, and save.
-2. A minute or two later the site is live at `https://truvis.github.io/AIP-OldPhotoImprover/`.
+2. A minute or two later the site is live at `https://<user>.github.io/<repo>/`.
 
-Optional: for link previews with a picture (in chat apps and social sites), set `"homepage"` in `package.json` to the
-site's address, run `npm run build`, and commit the updated `docs/`.
+Link previews (in chat apps and social sites) use the address in `"homepage"` in `package.json`, which is set to the
+demo, `https://tools.truv.is/fixer/`. For a copy at another address, set it to that address, run `npm run build`,
+and commit the updated `docs/`.
 
 ## The app
 

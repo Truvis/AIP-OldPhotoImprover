@@ -4,7 +4,7 @@
  * icons, so on install all of it is stored under a cache named after the build; every request for those files is
  * answered from that cache, and the network is used only for anything else.
  *
- * Updates: scripts/build.mjs replaces 13f265c55091 below with a hash of the built files, so every new build changes
+ * Updates: scripts/build.mjs replaces 71fc67e81a34 below with a hash of the built files, so every new build changes
  * this file. Browsers check sw.js for changes when the app is opened; a changed file installs alongside the old one,
  * takes over at once (skipWaiting and clients.claim), and deletes the previous cache. A page that is already open
  * keeps running the version it loaded; the next visit gets the new one.
@@ -12,7 +12,7 @@
  * The page registers this worker only when it is served over http(s); see the inline script in src/app.html. */
 'use strict';
 
-const CACHE = 'fixer-13f265c55091';
+const CACHE = 'fixer-71fc67e81a34';
 
 // Every file of the built site, relative to this worker (the build checks that each one exists).
 const FILES = [
