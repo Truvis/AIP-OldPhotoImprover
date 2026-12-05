@@ -23,6 +23,7 @@ which scikit-image lists as CC0 (photo by Lav Varshney). The icons and the link-
 ## Development only (not part of the built app or this repository)
 
 - [pngjs](https://github.com/lukeapage/pngjs) (MIT), used by the Node test tools; installed by `npm install`.
-- The Python packages in `tests/requirements.txt` (NumPy, OpenCV for Python, scikit-image, Pillow, Playwright).
+- The Python packages in `tests/requirements.txt` (NumPy, OpenCV for Python, scikit-image, Pillow, Playwright), and
+  Matplotlib and SciPy (installed with scikit-image) for the README figures (`scripts/make-readme-images.py`).
 - The test corpus is generated locally from the scikit-image sample images by `tests/make_corpus.py` and is not
   committed.
