@@ -2,6 +2,8 @@
 node_modules/
 # debug build used by the browser tests (npm run build:debug)
 build/
+# hostable zip of the built site (npm run package)
+dist/
 # generated test data and results (tests/make_*.py, tests/run_corpus.js, tests/e2e)
 tests/corpus/
 tests/out/

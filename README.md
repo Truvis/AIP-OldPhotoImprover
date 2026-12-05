@@ -1,5 +1,7 @@
 # Fixer: old photo improver
 
+*This project is dedicated to Grandpa Raymon Valentine.*
+
 Fixer cleans up photos of old prints, in the browser. Give it a phone photo or a flatbed scan of a print: it finds the
 print, squares it up, crops away the background and the paper border, removes dust, scratches and newspaper dots, and
 brings back faded colour and tone. Everything runs on your own device; photos are never uploaded.
@@ -35,8 +37,12 @@ found. [Where the pictures come from](#where-the-pictures-come-from) explains ho
   is at `https://truvis.github.io/AIP-OldPhotoImprover/`. To keep it as an app that works offline, install it: in
   Chrome or Edge use the install button in the address bar; on iPhone or iPad use Share, then Add to Home Screen.
 - **As a single file**: download [`docs/index.html`](docs/index.html) and open it in a current Chrome, Edge, Firefox
-  or Safari. It works fully offline; installing it as an app needs the hosted version. To host it yourself, publish
-  the whole `docs/` folder: on its own, `index.html` would still ask its server for `sw.js` (offline support) and
+  or Safari. It works fully offline; installing it as an app needs the hosted version.
+- **On your own web server**: run `npm install` and `npm run package` ([Build from source](#build-from-source)) to
+  get `dist/fixer-site.zip`. It holds one folder, `fixer/`, with the whole site (everything in `docs/`), the licence
+  files and `HOSTING.txt`. Upload the folder's contents to any static web host, at the site's root or in a
+  sub-folder: every path is relative. Serve it over HTTPS so the app can be installed and used offline. Keep the
+  files together: on its own, a hosted `index.html` would still ask its server for `sw.js` (offline support) and
   find nothing there.
 
 ### Publish it on GitHub Pages
@@ -297,6 +303,7 @@ Needs [Node.js](https://nodejs.org/) 18 or newer. These commands are the same in
 npm install        # the pinned dependencies: OpenCV.js, UTIF.js, pako, the two fonts, and pngjs for the tests
 npm run build      # writes docs/: index.html, manifest.webmanifest, sw.js, icons and the screenshot
 npm run serve      # serves docs/ at http://localhost:8080/, with install and offline support
+npm run package    # builds, then writes dist/fixer-site.zip: the site and its licences, ready to upload to a host
 ```
 
 `docs/` is generated: change the files in `src/` and build again. The committed `docs/` is exactly what `npm run
@@ -313,6 +320,7 @@ build` makes from `src/` and the pinned packages; rebuilding gives the same file
 | `src/sw.js` | The service worker, for offline use |
 | `scripts/build.mjs` | The build: inlines everything into one page and writes the web-app files |
 | `scripts/serve.mjs` | A small local web server for trying the built site |
+| `scripts/package.mjs` | Zips the built site with its licence files and hosting notes, for any web host |
 | `scripts/make-icons.py`, `scripts/make-screenshot.py` | Regenerate the icons and the install-dialog screenshot |
 | `scripts/make-readme-images.py`, `scripts/readme-renders.js`, `scripts/make-readme-screens.py` | Regenerate the README's figures and app screenshots |
 | `assets/` | The sample print, the icon source, the rendered icons and the README images ([details](assets/README.md)) |
