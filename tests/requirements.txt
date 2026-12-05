@@ -1,0 +1,7 @@
+# Python packages for the test corpus, scoring and browser tests (tested with Python 3.13).
+# After installing, fetch Playwright's browser once with: python -m playwright install chromium
+numpy>=1.24
+opencv-python-headless>=4.8
+scikit-image>=0.21
+pillow>=10.0
+playwright>=1.40

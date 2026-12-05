@@ -1,0 +1,17 @@
+# dependencies (npm install recreates them from package-lock.json)
+node_modules/
+# debug build used by the browser tests (npm run build:debug)
+build/
+# generated test data and results (tests/make_*.py, tests/run_corpus.js, tests/e2e)
+tests/corpus/
+tests/out/
+tests/e2e/out/
+# Python
+__pycache__/
+*.pyc
+.venv/
+# editors and operating systems
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
