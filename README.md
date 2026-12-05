@@ -1,6 +1,6 @@
 # Fixer: old photo improver
 
-*This project is dedicated to Grandpa Raymon Valentine.*
+*This project is dedicated to Grandpa Raymond Valentine.*
 
 Fixer cleans up photos of old prints, in the browser. Give it a phone photo or a flatbed scan of a print: it finds the
 print, squares it up, crops away the background and the paper border, removes dust, scratches and newspaper dots, and
