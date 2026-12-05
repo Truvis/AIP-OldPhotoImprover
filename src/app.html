@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<!--
+  Fixer page template. scripts/build.mjs fills each double-brace placeholder (fonts, favicons, link-preview tags,
+  OpenCV.js, the pipeline, the worker, the sample print, the TIFF decoders and the app) and writes one self-contained
+  HTML file to docs/index.html. Nothing is loaded from the network at run time.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fixer: old photo cleanup</title>
+<!-- What the app is, for search results, browser tabs and home screens. -->
+<meta name="description" content="Fixer cleans up photos of old prints in your browser: it finds the print, squares it up, and removes dust, scratches, fading and colour casts. Nothing is uploaded.">
+<meta name="application-name" content="Fixer">
+<meta name="theme-color" content="#262320">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Fixer">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<!-- Link previews (Open Graph, also read by most chat apps). The build adds og:url, og:image and a large card when
+     package.json sets "homepage", because previews need absolute addresses. -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Fixer">
+<meta property="og:title" content="Fixer: old photo cleanup">
+<meta property="og:description" content="Clean up photos of old prints in your browser: crop, straighten, remove dust and scratches, and bring back faded colour. Nothing is uploaded.">
+{{SOCIAL}}
+<!-- Icons. The two favicons are embedded, so they also show when the page is opened as a single file from disk. -->
+<link rel="icon" href="{{FAVICON_SVG}}" type="image/svg+xml">
+<link rel="icon" href="{{FAVICON_PNG}}" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<script>
+  // Install and offline support: the web-app manifest and the service worker (sw.js) are used only when the page is
+  // served over http(s). Opened from disk, both are skipped, because browsers refuse them on file:// pages.
+  if (/^https?:$/.test(location.protocol)) {
+    const manifest = document.createElement('link');
+    manifest.rel = 'manifest'; manifest.href = 'manifest.webmanifest';
+    document.head.append(manifest);
+    if ('serviceWorker' in navigator) {
+      addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline support is unavailable:', e)));
+    }
+  }
+</script>
+<style>
+/*
+VOICE: careful and plain, like an archivist's note pinned to an album; the tool first, words second.
+IDEA: the black album page. Every result is mounted with cream photo corners and captioned in white-ink handwriting.
+PICTURE: the restored print, large, held by four photo corners; a compare divider slides across it.
+COLOUR and TYPE: album page #262320, raised #302c28, corner cream #e9e0ca, faded ink #a69c87, bookcloth maroon #8e2f3b.
+  Hanken Grotesk for the interface; Caveat only for captions. One palette in both themes (the album is the setting).
+LAYOUT: modest title row; print stage left, adjustments right above 960px; album strip of mounted prints below;
+  under 720px it stacks title, print, strip, adjustments.
+*/
+/* ---- fonts, embedded by the build (Hanken Grotesk variable 100-900; Caveat 500) */
+@font-face{font-family:'Hanken Grotesk';src:url(data:font/woff2;base64,{{FONT_HANKEN}}) format('woff2');font-weight:100 900;font-display:swap}
+@font-face{font-family:'Caveat';src:url(data:font/woff2;base64,{{FONT_CAVEAT}}) format('woff2');font-weight:500;font-display:swap}
+/* ---- palette; always dark, whatever the system theme */
+:root{color-scheme:dark;--page:#262320;--raised:#302c28;--line:#4b453e;--cream:#e9e0ca;--dim:#a69c87;--cloth:#8e2f3b;--cloth-hi:#a33a47;--corner-a:#f1e9d5;--corner-b:#d9cdb1}
+:root[data-theme=light],:root[data-theme=dark]{color-scheme:dark}
+/* ---- base: the page is the album, with a faint paper grain (an inline SVG noise tile) */
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--page);color:var(--cream);font:16px/1.55 'Hanken Grotesk',system-ui,-apple-system,'Segoe UI',sans-serif;overflow-x:clip;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 .96 0 0 0 0 .88 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--cream);outline-offset:3px}
+/* ---- title row and buttons (the primary button is bookcloth maroon) */
+.top{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px 24px;padding:22px max(4vw,16px) 6px}
+h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01em}
+.sub{margin:6px 0 0;color:var(--dim);max-width:62ch}
+.actions{display:flex;flex-wrap:wrap;gap:10px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 18px;border-radius:3px;border:1px solid var(--line);background:transparent;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--dim)}
+.btn.primary{background:var(--cloth);border-color:var(--cloth)}
+.btn.primary:hover{background:var(--cloth-hi);border-color:var(--cloth-hi)}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+/* ---- the desk: stage and album on the left, panel on the right (stacked on narrow screens, see the end) */
+.desk{display:grid;grid-template-columns:minmax(0,1fr) 330px;grid-template-areas:'stage panel' 'album panel';gap:18px 28px;padding:10px max(4vw,16px) 8px;align-items:start}
+.stage{grid-area:stage}.panel{grid-area:panel}.album{grid-area:album}
+/* ---- stage: view switcher, then the print mounted with four cream photo corners */
+.stage{display:flex;flex-direction:column;align-items:center}
+.views{display:flex;gap:4px;align-self:flex-start;border:1px solid var(--line);border-radius:3px;padding:3px}
+.views button{min-height:38px;padding:0 14px;border:0;background:transparent;border-radius:2px;cursor:pointer;color:var(--dim)}
+.views button[aria-pressed=true]{background:var(--raised);color:var(--cream)}
+.well{position:relative;width:100%;height:min(66vh,760px);min-height:320px;display:grid;place-items:center;touch-action:none}
+.mount{position:relative;margin:0;line-height:0;box-shadow:0 2px 0 rgba(0,0,0,.35),0 14px 34px rgba(0,0,0,.5);--c:clamp(20px,3vw,36px)}
+.mount canvas{display:block;background:#efe8d6}
+.mount i{position:absolute;width:var(--c);height:var(--c);background:linear-gradient(135deg,var(--corner-a),var(--corner-b));filter:drop-shadow(0 1px 1.4px rgba(0,0,0,.6));pointer-events:none}
+.mount .tl{top:-4px;left:-4px;clip-path:polygon(0 0,100% 0,0 100%)}
+.mount .tr{top:-4px;right:-4px;clip-path:polygon(0 0,100% 0,100% 100%)}
+.mount .br{bottom:-4px;right:-4px;clip-path:polygon(100% 0,100% 100%,0 100%)}
+.mount .bl{bottom:-4px;left:-4px;clip-path:polygon(0 0,100% 100%,0 100%)}
+.mount.bare i{display:none}
+/* a new result "develops" like a print in the tray: from pale and flat to full tone */
+.develop{animation:develop .9s ease-out}
+@keyframes develop{from{filter:brightness(1.9) contrast(.35) saturate(0)}to{filter:none}}
+/* empty-state message, and the thin progress bar along the top of the stage */
+.overlay{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;pointer-events:none}
+.overlay p{margin:0;max-width:40ch;color:var(--dim)}
+.overlay strong{display:block;font-size:22px;color:var(--cream);font-weight:650;margin-bottom:6px}
+.busy{position:absolute;left:0;right:0;top:0;height:3px;overflow:hidden;opacity:0;transition:opacity .2s}
+.busy.on{opacity:1}
+.busy::before{content:'';position:absolute;inset:0;width:35%;background:var(--cream);animation:slide 1.1s ease-in-out infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+/* handwritten caption under the print, notes, and the crop and spot tool rows */
+.caption{font-family:Caveat,'Segoe Print','Bradley Hand',cursive;font-size:28px;line-height:1.15;margin:14px 0 0;text-align:center;color:var(--cream);overflow-wrap:anywhere}
+.notes{margin:4px 0 0;color:var(--dim);text-align:center;max-width:70ch}
+.croptools{display:none;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:12px}
+.croptools.on{display:flex}
+.croptools .hint{flex-basis:100%;margin:0;text-align:center;color:var(--dim)}
+.sizes{display:flex;gap:4px;border:1px solid var(--line);border-radius:3px;padding:3px}
+.sizes button{min-height:38px;padding:0 14px;border:0;background:transparent;border-radius:2px;cursor:pointer;color:var(--dim)}
+.sizes button[aria-pressed=true]{background:var(--raised);color:var(--cream)}
+canvas.spotting{cursor:crosshair;touch-action:none}
+/* ---- panel: settings for the selected photo */
+.panel{background:var(--raised);border-radius:3px;padding:18px 18px 8px}
+.panel h2{font-size:17px;margin:0 0 10px;font-weight:680}
+.group{border-top:1px solid var(--line);padding:14px 0}
+.group:first-of-type{border-top:0;padding-top:0}
+.field{display:grid;gap:4px;margin:0 0 12px}
+.field > span{display:flex;justify-content:space-between;gap:8px}
+.field output{color:var(--dim);font-variant-numeric:tabular-nums}
+.field small{color:var(--dim);font-size:13px;line-height:1.35}
+select{min-height:44px;padding:0 10px;border-radius:3px;border:1px solid var(--line);background:var(--page);font-size:16px;width:100%}
+/* sliders: a hairline track and a cream thumb, styled for both WebKit/Blink and Firefox */
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:30px;background:transparent;cursor:pointer;margin:0}
+input[type=range]::-webkit-slider-runnable-track{height:2px;background:var(--line)}
+input[type=range]::-moz-range-track{height:2px;background:var(--line)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:var(--cream);margin-top:-8px;border:0}
+input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--cream);border:0}
+.check{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+.check input{width:20px;height:20px;accent-color:var(--cloth)}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.row .btn{flex:1 1 auto}
+details{border-top:1px solid var(--line);padding:12px 0}
+summary{cursor:pointer;min-height:32px;display:flex;align-items:center}
+details p,details li{color:var(--dim);font-size:15px}
+details ul{margin:6px 0 0;padding-left:18px}
+/* ---- album strip: mounted thumbnails with handwritten names, then the add tile */
+.album{padding:4px 0 20px}
+.album-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.album-head h2{font-size:17px;margin:0;font-weight:680}
+.strip{display:flex;gap:26px;overflow-x:auto;scroll-snap-type:x proximity;padding:18px 6px 10px;list-style:none;margin:0}
+.strip li{flex:none;scroll-snap-align:start;display:flex;flex-direction:column;align-items:center;gap:6px;width:150px}
+.thumb{position:relative;display:grid;place-items:center;width:150px;height:116px;border:0;background:transparent;padding:0;cursor:pointer}
+.thumb img{max-width:132px;max-height:104px;display:block;box-shadow:0 6px 16px rgba(0,0,0,.5);background:#efe8d6}
+.thumb .c{position:absolute;width:13px;height:13px;background:linear-gradient(135deg,var(--corner-a),var(--corner-b))}
+.thumb[aria-current=true]{outline:2px solid var(--cream);outline-offset:4px;border-radius:2px}
+.strip .name{font-family:Caveat,cursive;font-size:20px;line-height:1.1;text-align:center;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.strip .state{font-size:13px;color:var(--dim);min-height:18px}
+.strip .tools{display:flex;gap:6px;align-items:center}
+.strip .tools label{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--dim);min-height:32px;cursor:pointer}
+.strip .tools button{border:0;background:transparent;color:var(--dim);min-height:32px;min-width:32px;cursor:pointer;font-size:13px}
+.addtile{width:150px;height:116px;background:transparent;border:1.5px dashed var(--line);display:grid;place-items:center;text-align:center;color:var(--dim);cursor:pointer;padding:8px;border-radius:2px}
+.addtile:hover{border-color:var(--dim);color:var(--cream)}
+.mergebar{display:none;align-items:center;gap:12px;flex-wrap:wrap}
+.mergebar.on{display:flex}
+.mergebar span{color:var(--dim)}
+/* ---- drop target over the whole page while files are dragged in, and the message toast */
+.drop{position:fixed;inset:0;background:rgba(20,18,16,.82);display:none;place-items:center;z-index:20;font-size:24px}
+.drop.on{display:grid}
+.drop div{border:2px dashed var(--cream);padding:40px 56px;border-radius:4px;font-family:Caveat,cursive;font-size:34px}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--cream);color:#262320;padding:10px 16px;border-radius:3px;max-width:min(92vw,560px);z-index:30;display:none;font-weight:560}
+.toast.on{display:block}
+.foot{padding:0 max(4vw,16px) 28px;color:var(--dim);font-size:13px}
+.foot p{margin:0;max-width:90ch}
+.sample-note{font-size:13px;color:var(--dim);margin:2px 0 0}
+/* ---- narrow screens stack the desk; reduced motion turns the animations off */
+@media (max-width:960px){.desk{grid-template-columns:minmax(0,1fr);grid-template-areas:'stage' 'album' 'panel'}}
+@media (max-width:720px){h1{font-size:34px}.well{height:62vh;min-height:280px}}
+@media (prefers-reduced-motion:reduce){.develop{animation:none}.busy::before{animation:none;width:100%;opacity:.5}}
+</style>
+</head>
+<body>
+<!-- Title row: the name, what it does, and the two main actions. The file input stays hidden; Add photos opens it. -->
+<header class="top">
+  <div>
+    <h1>Fixer</h1>
+    <p class="sub">Add photos of old prints, taken with a phone or a scanner. Each one is cropped to the picture, straightened, cleaned of dust, stains and newspaper dots, and its faded tones are brought back. Your photos never leave this device.</p>
+  </div>
+  <div class="actions">
+    <button class="btn primary" id="addBtn" type="button">Add photos</button>
+    <button class="btn" id="dlAll" type="button" disabled>Download all</button>
+    <input id="file" type="file" accept="image/*,.tif,.tiff,.heic,.heif" multiple hidden>
+  </div>
+</header>
+
+<main class="desk">
+  <!-- Stage: view switcher; the selected print on a canvas, mounted with four photo corners; the empty-state message
+       and progress bar; caption and notes; then the tool rows for the Crop and Spots views. app.js draws the canvas. -->
+  <section class="stage" aria-label="Selected photo">
+    <div class="views" role="group" aria-label="View">
+      <button type="button" data-view="result" aria-pressed="true">Result</button>
+      <button type="button" data-view="compare" aria-pressed="false">Before and after</button>
+      <button type="button" data-view="crop" aria-pressed="false">Crop</button>
+      <button type="button" data-view="spots" aria-pressed="false">Spots</button>
+    </div>
+    <div class="well" id="well">
+      <figure class="mount" id="mount" hidden>
+        <canvas id="view" tabindex="0" aria-label="Photo"></canvas>
+        <i class="tl"></i><i class="tr"></i><i class="br"></i><i class="bl"></i>
+      </figure>
+      <div class="overlay" id="empty">
+        <p><strong id="emptyTitle">Loading the image engine</strong><span id="emptyText">This takes a few seconds the first time.</span></p>
+      </div>
+      <div class="busy" id="busy" aria-hidden="true"></div>
+    </div>
+    <p class="caption" id="caption"></p>
+    <p class="notes" id="notes" aria-live="polite"></p>
+    <div class="croptools" id="croptools">
+      <button class="btn" type="button" id="cropWhole">Use the whole photo</button>
+      <button class="btn" type="button" id="cropAuto">Detect the print again</button>
+    </div>
+    <!-- spot sizes are fractions of the picture's long side -->
+    <div class="croptools" id="spottools">
+      <p class="hint">Tap a mark, speck or stain to remove it. Each tap is applied in a moment.</p>
+      <div class="sizes" role="group" aria-label="Spot size">
+        <button type="button" data-size="0.006" aria-pressed="false">Small</button>
+        <button type="button" data-size="0.012" aria-pressed="true">Medium</button>
+        <button type="button" data-size="0.024" aria-pressed="false">Large</button>
+      </div>
+      <button class="btn" type="button" id="spotUndo" disabled>Undo</button>
+      <button class="btn" type="button" id="spotClear" disabled>Clear all</button>
+    </div>
+  </section>
+
+  <!-- Panel: settings for the selected photo. app.js builds the sliders inside #sliders (SLIDERS in app.js). -->
+  <aside class="panel" aria-label="This photo">
+    <div class="group">
+      <h2>This photo</h2>
+      <label class="check"><input type="checkbox" id="trim" checked> Crop to the picture</label>
+      <label class="check"><input type="checkbox" id="tone" checked> Keep the print's original tone</label>
+      <button class="btn primary" type="button" id="dl" disabled style="width:100%;margin-top:6px">Download this photo</button>
+    </div>
+    <details id="fine"><summary>Fine-tune this photo</summary>
+      <label class="field" style="margin-top:10px"><span>What is this photo?</span>
+        <select id="mode">
+          <option value="auto">Work it out automatically</option>
+          <option value="phone">A phone photo of a print</option>
+          <option value="scan">A flatbed scan</option>
+          <option value="cropped">Already cropped to the photo</option>
+        </select>
+      </label>
+      <label class="field"><span>Colour</span>
+        <select id="mono">
+          <option value="auto">Work it out automatically</option>
+          <option value="mono">Black and white</option>
+          <option value="color">Colour photo</option>
+        </select>
+      </label>
+      <label class="field"><span>Film negative</span>
+        <select id="neg">
+          <option value="off">No, a print or slide</option>
+          <option value="color">Colour negative (orange film)</option>
+          <option value="bw">Black-and-white negative</option>
+        </select>
+      </label>
+      <div id="sliders"></div>
+      <div class="row">
+        <button class="btn" type="button" id="applyAll">Use these settings for every photo</button>
+        <button class="btn" type="button" id="reset">Reset</button>
+      </div>
+    </details>
+    <details><summary>Save options</summary>
+      <label class="field" style="margin-top:10px"><span>File type</span>
+        <select id="fmt"><option value="jpeg">JPEG (smaller files)</option><option value="png">PNG (no compression loss)</option></select>
+      </label>
+    </details>
+    <details id="done"><summary>What was done to this photo</summary><ul id="steps"></ul></details>
+    <details><summary>Glare on a glossy print?</summary>
+      <p>Take three to five photos of the same print, tilting the phone a little each time so the glare moves. Add them all, tick Combine under each one, then choose Combine shots. Fixer lines them up and keeps the glare-free parts of each.</p>
+    </details>
+    <details><summary>Tips for the best results</summary>
+      <ul>
+        <li>Shoot in even daylight, phone parallel to the print, flash off.</li>
+        <li>Large photos are cleaned at up to 4096 pixels on the long side, which is plenty for prints.</li>
+        <li>For several prints on a scanner, scan them together; each is cut out separately.</li>
+        <li>JPEG, PNG, WebP and TIFF open in every browser; HEIC opens in Safari.</li>
+      </ul>
+    </details>
+  </aside>
+<!-- Album strip: one mounted thumbnail per print, built by app.js (renderStrip). -->
+<section class="album" aria-label="Your photos">
+  <div class="album-head">
+    <h2 id="albumTitle">Your photos</h2>
+    <div class="mergebar" id="mergebar"><span id="mergeCount"></span><button class="btn" type="button" id="mergeBtn">Combine shots</button></div>
+  </div>
+  <ol class="strip" id="strip"></ol>
+</section>
+</main>
+
+
+<footer class="foot"><p>Runs entirely in your browser using OpenCV.js (Apache-2.0), UTIF.js (MIT) and pako (MIT and Zlib). Fonts: Hanken Grotesk and Caveat (SIL Open Font License). Nothing is uploaded.</p></footer>
+<!-- Full-page drop target while files are dragged in, and the message toast. -->
+<div class="drop" id="drop"><div>Drop to add photos</div></div>
+<div class="toast" id="toast" role="status"></div>
+
+<!-- Engine code, kept as plain text: app.js joins these three blocks into one blob and starts it as a Web Worker. -->
+<script type="text/plain" id="cv-src">{{CV}}</script>
+<script type="text/plain" id="fixer-src">{{PIPELINE}}</script>
+<script type="text/plain" id="worker-src">{{WORKER}}</script>
+<!-- The sample print shown on first start (a base64 JPEG). -->
+<script type="text/plain" id="demo-src">{{DEMO}}</script>
+<!-- TIFF support: pako (inflate) must load before UTIF.js, which picks it up as self.pako. -->
+<script>
+{{PAKO}}
+</script>
+<script>
+{{UTIF}}
+</script>
+<!-- The interface. -->
+<script>
+{{APP}}
+</script>
+</body>
+</html>

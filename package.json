@@ -1,0 +1,25 @@
+{
+  "name": "fixer-photo-cleanup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixer: automatic old-photo cleanup that runs entirely in the browser. Finds the print in a phone photo or scan, squares it up, and removes dust, scratches, fading and colour casts.",
+  "homepage": "",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:debug": "node scripts/build.mjs --debug",
+    "serve": "node scripts/serve.mjs docs 8080",
+    "test": "node tests/run_corpus.js --neutral",
+    "check:opencv": "node tests/check_opencv.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@fontsource-variable/hanken-grotesk": "5.3.0",
+    "@fontsource/caveat": "5.3.0",
+    "@techstark/opencv-js": "4.12.0-release.1",
+    "pako": "1.0.11",
+    "pngjs": "7.0.0",
+    "utif": "3.1.0"
+  }
+}

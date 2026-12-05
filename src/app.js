@@ -1,0 +1,865 @@
+{
+  /* Fixer interface. Runs on the page; every image operation goes to an engine (a Web Worker running worker.js, see
+   * "engines" below). Sections, in order: helpers, engines, adding photos (decoding, TIFF), results, re-rendering after
+   * edits, the album strip, selection and notes, the viewer (result, compare, crop and spots views), panel controls,
+   * saving (single files and a zip), combining shots, input (picker, drag and drop, paste, keys) and start-up.
+   *
+   * Data model, all in STATE:
+   *   srcs    the photos the user added: {id, name, file, status: queued | working | done | error, mode, settings,
+   *           engine (which engine holds it), preview, w, h, ...}
+   *   prints  results, one per print found in a photo: {id, srcId, index, count, region, settings, blob, previewBmp,
+   *           beforeBmp, thumb, info, dirty (needs a render), pendingReq (render in flight), ...}
+   *   sel     id of the selected print; view: 'result' | 'compare' | 'crop' | 'spots'
+   * The whole file is one block, so nothing leaks into the page's global scope. */
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  // every element the interface touches, looked up once
+  const el = {
+    well: $('#well'), mount: $('#mount'), canvas: $('#view'), empty: $('#empty'), emptyTitle: $('#emptyTitle'), emptyText: $('#emptyText'),
+    busy: $('#busy'), caption: $('#caption'), notes: $('#notes'), croptools: $('#croptools'), strip: $('#strip'), sliders: $('#sliders'),
+    mode: $('#mode'), mono: $('#mono'), neg: $('#neg'), trim: $('#trim'), tone: $('#tone'), fmt: $('#fmt'), dl: $('#dl'), dlAll: $('#dlAll'), steps: $('#steps'),
+    spottools: $('#spottools'), spotUndo: $('#spotUndo'), spotClear: $('#spotClear'),
+    file: $('#file'), drop: $('#drop'), toast: $('#toast'), mergebar: $('#mergebar'), mergeCount: $('#mergeCount'), albumTitle: $('#albumTitle'),
+  };
+  // default settings for a new photo; mirrors DEFAULTS in pipeline.js (strengths 0..1)
+  const DEF = { color: 0.85, fade: 0.7, contrast: 0.35, vibrance: 0.5, dust: 0.6, scratches: 0.5, descreen: 0.7, glare: 0, denoise: 0.25, sharpen: 0.35, brightness: 0, flatten: 0.8, mono: 'auto', tone: 0.7, trimBorder: true, negative: 'off' };
+  // Working size: the engine's memory is capped (1 GiB in this OpenCV.js build), so photos are cleaned at up to
+  // 4096 px on the long side (about 12.6 MP). After a crash the photo is retried once at 2600 px.
+  const MAX_SIDE = 4096, RETRY_SIDE = 2600;
+  // scale that fits w x h within side px on the long side and 0.75 x side^2 pixels in all; never enlarges
+  const fitScale = (w, h, side) => Math.min(1, side / Math.max(w, h), Math.sqrt(0.75 * side * side / (w * h)));
+  // fine-tune sliders: [setting, label, help text, min, max]; min and max default to 0 and 100 (shown as percent)
+  const SLIDERS = [
+    ['brightness', 'Brightness', '', -50, 50],
+    ['color', 'Colour and fading', 'Rebalances colour dyes that faded unevenly. On black-and-white prints it removes stains and colour blotches.'],
+    ['fade', 'Blacks and whites', 'Brings back washed-out shadows and yellowed whites.'],
+    ['contrast', 'Local contrast', 'Lifts detail in flat, low-contrast prints.'],
+    ['dust', 'Dust and specks', ''],
+    ['scratches', 'Scratches and cracks', 'Removes clear bright scratch lines. Faint hairline scratches are often missed, and high settings can also remove real thin details such as poles, wires or tripod legs.'],
+    ['descreen', 'Newspaper dots', 'Only applied when a printed dot pattern is found.'],
+    ['flatten', 'Uneven lighting', 'For phone photos: evens out shadows and light fall-off.'],
+    ['glare', 'Glare spots', 'Small glare on a single photo. For large glare, combine several shots.'],
+    ['denoise', 'Grain and noise', ''],
+    ['sharpen', 'Sharpness', ''],
+    ['tone', 'Original tone', 'For black-and-white prints: how much of the print\'s own warm tone is put back after cleaning.'],
+  ];
+  // all interface state; see the data model at the top
+  const STATE = { srcs: [], prints: [], sel: null, view: 'result', split: 0.5, fmt: 'jpeg', req: 0, defaults: { ...DEF }, layout: null, drag: null, hover: null, spotSize: 0.012 };
+  // save service from a host page (see start-up); null in a normal browser
+  let downloads = null;
+
+  // ---------------------------------------------------------------- small helpers
+  // unique ids for photos and prints
+  let uidN = 0; const uid = () => `x${Date.now().toString(36)}${(uidN++).toString(36)}`;
+  let toastT = 0;
+  // a short message at the bottom of the page
+  function toast(msg, ms = 3800) { el.toast.textContent = msg; el.toast.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => el.toast.classList.remove('on'), ms); }
+  // file name without its extension, made safe for saving
+  const baseName = (n) => (n || 'photo').replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80) || 'photo';
+  // remembered defaults and file type (localStorage; skipped where storage is blocked)
+  function loadPrefs() { try { const p = JSON.parse(localStorage.getItem('fixer.prefs2') || '{}'); if (p.defaults) STATE.defaults = { ...DEF, ...p.defaults }; if (p.fmt) STATE.fmt = p.fmt; } catch (e) { /* storage unavailable */ } }
+  function savePrefs() { try { localStorage.setItem('fixer.prefs2', JSON.stringify({ defaults: STATE.defaults, fmt: STATE.fmt })); } catch (e) { /* storage unavailable */ } }
+  // the selected print, a print's photo, and the options sent with every render
+  const cur = () => STATE.prints.find((p) => p.id === STATE.sel) || null;
+  const srcOf = (p) => STATE.srcs.find((s) => s.id === p.srcId);
+  const opts = () => ({ format: STATE.fmt, quality: 0.92, preview: 1600 });
+
+  // ---------------------------------------------------------------- engines
+  // Each image engine runs in its own worker. Machines with enough cores and memory get a second engine once
+  // there is a queue, so batches finish about twice as fast; phones and small machines keep one (each engine may
+  // use up to 1 GiB). An engine keeps the photos it opened, so edits go back to the engine that holds the photo.
+  const ENGINE_MAX = (() => {
+    const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory;   // deviceMemory: Chromium only
+    const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || !!(navigator.userAgentData && navigator.userAgentData.mobile);
+    return mobile || cores < 4 || (mem && mem < 8) ? 1 : 2;
+  })();
+  const engines = [];   // { w, ready, lastBeat, job }
+  // workerURL: blob URL of the engine code, built once; everReady: an engine has started at least once
+  let workerURL = null, everReady = false;
+  // true once any engine can take work
+  const anyReady = () => engines.some((e) => e && e.ready);
+  // an engine is busy while it runs a job or owes a render
+  const engineBusy = (k) => !!engines[k].job || STATE.prints.some((p) => p.pendingReq && p.engine === k);
+  // where an edit is rendered: the engine that holds the photo when it is free, else a free engine (which asks for
+  // the photo), else the holder, which renders it after its current job
+  function engineFor(s) {
+    const ready = engines.map((e, k) => (e && e.ready ? k : -1)).filter((k) => k >= 0);
+    if (!ready.length) return -1;
+    const holder = s && ready.includes(s.engine) ? s.engine : -1;
+    if (holder >= 0 && !engineBusy(holder)) return holder;
+    const free = ready.find((k) => !engineBusy(k));
+    return free !== undefined ? free : holder >= 0 ? holder : ready[0];
+  }
+  /** Starts engine k: a Worker built from the three script blocks in the page (OpenCV.js, pipeline, worker). */
+  function startEngine(k) {
+    if (!workerURL) {
+      const code = ['cv-src', 'fixer-src', 'worker-src'].map((id) => document.getElementById(id).textContent).join('\n;\n');
+      workerURL = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    }
+    const e = { w: new Worker(workerURL), ready: false, lastBeat: Date.now(), job: null };
+    engines[k] = e;
+    e.w.onmessage = (ev) => { if (engines[k] !== e) return; e.lastBeat = Date.now(); onWorker(ev, k); };
+    e.w.onerror = (ev) => {
+      if (engines[k] !== e) return;
+      console.error(ev);
+      if (!everReady) showEmpty('The image engine failed to start', 'Your browser may block WebAssembly in this page. Try opening the file in a current Chrome, Edge, Firefox or Safari.');
+      else engineCrashed(k, 'stopped');
+    };
+  }
+  // send a message to engine k, transferring buffers instead of copying them
+  const post = (k, msg, transfer) => engines[k].w.postMessage(msg, transfer || []);
+  // An engine is replaced after an out-of-memory abort or a hang; its photo in progress is retried once, smaller.
+  function engineCrashed(k, why) {
+    console.warn(`image engine ${k + 1} restarted:`, why);
+    try { engines[k].w.terminate(); } catch (e) { /* already gone */ }
+    const s = STATE.srcs.find((x) => x.status === 'working' && x.engine === k);
+    if (s) {
+      if (!s.file) failSource(s, new Error('Ran out of memory while combining the shots. Try two or three shots instead.'));
+      else if ((s.maxSide || MAX_SIDE) > RETRY_SIDE) { s.maxSide = RETRY_SIDE; s.retried = true; s.status = 'queued'; s.progress = ''; }
+      else failSource(s, new Error('This photo is too large for the memory this browser allows. Try a smaller copy of it.'));
+      if (s.done) { const d = s.done; s.done = null; d(); }
+    }
+    for (const p of STATE.prints) if (p.pendingReq && p.engine === k) { p.pendingReq = 0; p.dirty = true; const d = p.resolveWait; p.resolveWait = null; if (d) d(); }
+    for (const [req, job] of pendingNeed) if (job.engine === k) pendingNeed.delete(req);
+    renderStrip(); setBusy();
+    startEngine(k);
+  }
+  // watchdog: an engine with work that has been silent for 4 minutes is taken to be hung and replaced
+  setInterval(() => {
+    engines.forEach((e, k) => {
+      if (!e || !e.ready) return;
+      if (engineBusy(k) && Date.now() - e.lastBeat > 240000) engineCrashed(k, 'no response for 4 minutes');
+    });
+  }, 10000);
+  // renders by request id, kept in case the engine replies need-source and the photo must be sent again
+  const pendingNeed = new Map();
+  /** Handles every message from engine k (worker.js lists them). */
+  async function onWorker(e, k) {
+    const m = e.data;
+    if (m.t === 'ready') {
+      engines[k].ready = true;
+      const first = !everReady; everReady = true;
+      // the first engine to start loads the sample print if the user has not added photos yet
+      if (first && !STATE.srcs.length) addSample();
+      else { refreshEmpty(); pump(); for (const p of STATE.prints) if (p.dirty && p.id === STATE.sel && !p.pendingReq) renderPrint(p); }
+    } else if (m.t === 'crashed') {
+      engineCrashed(k, m.message);
+    } else if (m.t === 'fatal') {
+      showEmpty('The image engine failed to start', m.message);
+    } else if (m.t === 'merged') {
+      const s = STATE.srcs.find((x) => x.id === m.id); if (!s) return;
+      const c = document.createElement('canvas'); c.width = m.width; c.height = m.height;
+      // the combined image becomes this photo's file, so retries and re-renders decode it like any other photo
+      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.buffer), m.width, m.height), 0, 0);
+      s.preview = shrink(c, 1400); s.w = m.width; s.h = m.height; s.mergeNotes = m.notes;
+      s.file = await new Promise((r) => c.toBlob(r, 'image/png'));
+    } else if (m.t === 'progress') {
+      const s = STATE.srcs.find((x) => x.id === m.id); if (s && m.total > 1) { s.progress = `${m.done} of ${m.total}`; renderStrip(); }
+    } else if (m.t === 'result') {
+      await onResult(m);
+    } else if (m.t === 'rendered') {
+      await onRendered(m);
+    } else if (m.t === 'need-source') {
+      const s = STATE.srcs.find((x) => x.id === m.id); const job = pendingNeed.get(m.req);
+      if (!s || !job) return;
+      // the engine does not hold the photo (evicted, or another engine took the edit): decode it again and resend
+      try { const d = await decode(s.file, s.maxSide || MAX_SIDE); job.msg.img = d.img; post(k, job.msg, [d.img.buffer]); }
+      catch (err) { failSource(s, err); }
+    } else if (m.t === 'error') {
+      const s = STATE.srcs.find((x) => x.id === m.id);
+      const p = STATE.prints.find((x) => x.pendingReq === m.req && m.req);
+      console.warn('engine error:', m.message);
+      // a failed re-render keeps the previous result; a photo that failed is marked as failed
+      const plain = 'Something went wrong while cleaning this photo.';
+      if (p) { p.pendingReq = 0; const d = p.resolveWait; p.resolveWait = null; if (d) d(); setBusy(); toast(`Could not apply the change. ${plain}`); }
+      else if (s) failSource(s, new Error(plain));
+      else toast(plain);
+    }
+  }
+
+  // ---------------------------------------------------------------- adding photos
+  /** Queues picked, dropped or pasted files; anything that is not a picture is skipped with a message. */
+  function addFiles(files) {
+    const all = Array.from(files || []).filter(Boolean);
+    const list = all.filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|avif|dng)$/i.test(f.name));
+    if (!list.length) {
+      toast(all.some((f) => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) ? 'PDF scans cannot be opened here. Scan or save them as JPEG, PNG or TIFF.' : 'No photos found in that selection.');
+      return;
+    }
+    for (const f of list) STATE.srcs.push({ id: uid(), name: f.name || 'Pasted photo', file: f, status: 'queued', mode: 'auto', settings: { ...STATE.defaults }, checked: false });
+    const skipped = all.length - list.length;
+    if (skipped) toast(`Skipped ${skipped === 1 ? 'one file that is' : `${skipped} files that are`} not a photo. PDF scans cannot be opened here; save them as JPEG, PNG or TIFF.`, 7000);
+    renderStrip(); refreshEmpty(); pump();
+  }
+  /** Queues the built-in sample print, embedded in the page as base64. */
+  function addSample() {
+    const b64 = document.getElementById('demo-src').textContent.trim();
+    if (!b64) { refreshEmpty(); return; }
+    const bin = atob(b64), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    STATE.srcs.push({ id: uid(), name: 'Sample print', sample: true, file: new Blob([u8], { type: 'image/jpeg' }), status: 'queued', mode: 'auto', settings: { ...STATE.defaults }, checked: false });
+    renderStrip(); refreshEmpty(); pump();
+  }
+  /** Canvas scaled down to fit max px; the same canvas when it is already small enough. */
+  function shrink(canvas, max) {
+    const s = Math.min(1, max / Math.max(canvas.width, canvas.height));
+    if (s >= 1) return canvas;
+    const c = document.createElement('canvas'); c.width = Math.round(canvas.width * s); c.height = Math.round(canvas.height * s);
+    const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(canvas, 0, 0, c.width, c.height);
+    return c;
+  }
+  /** Kind of file from its first bytes (and its name, for camera RAW): 'raw' | 'tiff' | 'heic' | 'pdf' | 'image'. */
+  function fileKind(b, name) {
+    if (/\.(dng|cr2|cr3|nef|arw|orf|rw2|raf|pef|srw)$/i.test(name)) return 'raw';
+    if ((b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0) || (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0 && b[3] === 0x2a)) return 'tiff';
+    if (/^ftyp(heic|heix|hevc|hevx|heim|heis|hevm|hevs|mif1|msf1)/.test(String.fromCharCode(...b.slice(4, 12)))) return 'heic';
+    if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
+    return 'image';
+  }
+  /** New canvas and 2D context; throws a readable error when the browser cannot allocate it. */
+  function canvas2d(w, h) {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Not enough memory to open this photo. Close other tabs and try again.');
+    return [c, ctx];
+  }
+  /** Pixels to send to an engine, plus a 1400 px preview for the crop view. */
+  function packDecoded(c, ctx) {
+    const w = c.width, h = c.height, data = ctx.getImageData(0, 0, w, h);
+    return { img: { width: w, height: h, buffer: data.data.buffer }, preview: shrink(c, 1400), w, h };
+  }
+  /** Decodes a file to RGBA pixels at up to maxSide: the browser decodes JPEG, PNG, WebP, GIF, AVIF (and HEIC in
+   *  Safari); UTIF.js decodes TIFF. Errors are written for the user. */
+  async function decode(file, maxSide = MAX_SIDE) {
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const kind = fileKind(head, file.name || '');
+    if (kind === 'raw') throw new Error('Camera RAW files cannot be opened here. Export the photo as JPEG or TIFF first.');
+    if (kind === 'pdf') throw new Error('PDF scans cannot be opened here. Scan or save as JPEG, PNG or TIFF.');
+    if (kind === 'tiff') return decodeTiff(file, maxSide);
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image(); img.src = url;
+      try { await img.decode(); } catch (e) {
+        if (kind === 'heic') throw new Error('This is an HEIC photo, which this browser cannot open. Open this page in Safari, or save the photo as JPEG first.');
+        throw new Error('This file could not be read as a picture. It may be damaged or in a format this browser cannot open. Save it as JPEG or PNG and try again.');
+      }
+      const s = fitScale(img.naturalWidth, img.naturalHeight, maxSide);
+      const w = Math.max(1, Math.round(img.naturalWidth * s)), h = Math.max(1, Math.round(img.naturalHeight * s));
+      const [c, ctx] = canvas2d(w, h); ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, w, h); // drawImage applies EXIF orientation (CSS image-orientation: from-image)
+      return packDecoded(c, ctx);
+    } finally { URL.revokeObjectURL(url); }
+  }
+  // Area-average downscale of an RGBA buffer, so large scans never need a full-size canvas.
+  function boxResize(src, W, H, w, h) {
+    const out = new Uint8ClampedArray(w * h * 4), acc = new Float32Array(w * 4), fx = W / w, fy = H / h;
+    const xs0 = new Int32Array(w), xs1 = new Int32Array(w), wl = new Float32Array(w), wr = new Float32Array(w);
+    for (let x = 0; x < w; x++) {
+      const a = x * fx, b = a + fx; xs0[x] = Math.floor(a); xs1[x] = Math.min(W - 1, Math.ceil(b) - 1);
+      wl[x] = xs0[x] === xs1[x] ? b - a : xs0[x] + 1 - a; wr[x] = b - xs1[x];
+    }
+    for (let y = 0; y < h; y++) {
+      const a = y * fy, b = a + fy, y0 = Math.floor(a), y1 = Math.min(H - 1, Math.ceil(b) - 1);
+      acc.fill(0); let ws = 0;
+      for (let sy = y0; sy <= y1; sy++) {
+        const wy = y0 === y1 ? b - a : sy === y0 ? y0 + 1 - a : sy === y1 ? b - y1 : 1, base = sy * W * 4;
+        for (let x = 0; x < w; x++) {
+          let r = 0, g = 0, bl = 0, al = 0, wsum = 0;
+          for (let sx = xs0[x]; sx <= xs1[x]; sx++) {
+            const wx = sx === xs0[x] ? wl[x] : sx === xs1[x] ? wr[x] : 1, i = base + sx * 4;
+            r += src[i] * wx; g += src[i + 1] * wx; bl += src[i + 2] * wx; al += src[i + 3] * wx; wsum += wx;
+          }
+          const j = x * 4, k = wy / wsum; acc[j] += r * k; acc[j + 1] += g * k; acc[j + 2] += bl * k; acc[j + 3] += al * k;
+        }
+        ws += wy;
+      }
+      const o = y * w * 4; for (let j = 0; j < w * 4; j++) out[o + j] = acc[j] / ws;
+    }
+    return out;
+  }
+  /** TIFF through UTIF.js: the largest image page is used (raw sensor pages are skipped), shrunk with boxResize and
+   *  turned upright from its orientation tag. */
+  async function decodeTiff(file, maxSide) {
+    const bad = 'This TIFF file could not be read. Save it as JPEG or PNG and try again.';
+    if (!window.UTIF) throw new Error(bad);
+    const buf = await file.arrayBuffer();
+    let ifds; try { ifds = UTIF.decode(buf); } catch (e) { throw new Error(bad); }
+    const pages = (ifds || []).filter((f) => f.t256 && f.t257 && !(f.t262 && (f.t262[0] === 32803 || f.t262[0] === 34892)));
+    if (!pages.length) throw new Error(bad);
+    const page = pages.reduce((a, b) => (b.t256[0] * b.t257[0] > a.t256[0] * a.t257[0] ? b : a));
+    let rgba, W, H;
+    try { UTIF.decodeImage(buf, page, ifds); rgba = UTIF.toRGBA8(page); W = page.width; H = page.height; } catch (e) { throw new Error(bad); }
+    if (!W || !H || rgba.length < W * H * 4) throw new Error(bad);
+    const s = fitScale(W, H, maxSide), w = Math.max(1, Math.round(W * s)), h = Math.max(1, Math.round(H * s));
+    const px = s < 1 ? boxResize(rgba, W, H, w, h) : new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, w * h * 4);
+    rgba = null;
+    const [c0, x0] = canvas2d(w, h); x0.putImageData(new ImageData(px, w, h), 0, 0);
+    const o = page.t274 ? page.t274[0] : 1;                 // TIFF orientation tag
+    if (o === 1 || o < 1 || o > 8) return packDecoded(c0, x0);
+    const swap = o >= 5, [c, ctx] = canvas2d(swap ? h : w, swap ? w : h);
+    const T = { 2: [-1, 0, 0, 1, w, 0], 3: [-1, 0, 0, -1, w, h], 4: [1, 0, 0, -1, 0, h], 5: [0, 1, 1, 0, 0, 0], 6: [0, 1, -1, 0, h, 0], 7: [0, -1, -1, 0, h, w], 8: [0, -1, 1, 0, 0, w] }[o];
+    ctx.setTransform(...T); ctx.drawImage(c0, 0, 0); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    return packDecoded(c, ctx);
+  }
+  /** Starts queued photos on free engines, adding a second engine when photos wait and the machine allows it. */
+  function pump() {
+    const queued = STATE.srcs.filter((x) => x.status === 'queued');
+    if (!queued.length) return;
+    // start another engine when more photos wait than there are free (or starting) engines
+    const avail = engines.filter((e) => e && (!e.ready || !e.job)).length;
+    if (everReady && queued.length > avail && engines.length < ENGINE_MAX) startEngine(engines.length);
+    engines.forEach((e, k) => {
+      if (!e || !e.ready || e.job) return;
+      const s = STATE.srcs.find((x) => x.status === 'queued');
+      if (s) runOn(k, s);
+    });
+  }
+  /** Decodes photo s and has engine k process it; settles when the engine has answered or the photo failed. */
+  async function runOn(k, s) {
+    const e = engines[k]; e.job = s.id; s.engine = k; s.status = 'working'; renderStrip(); setBusy();
+    try {
+      const d = await decode(s.file, s.maxSide || MAX_SIDE);
+      s.preview = d.preview; s.w = d.w; s.h = d.h;
+      await new Promise((resolve) => {
+        s.done = resolve;
+        post(k, { t: 'process', id: s.id, img: d.img, mode: s.mode, settingsAll: s.settings, opts: opts() }, [d.img.buffer]);
+      });
+    } catch (err) { failSource(s, err); }
+    if (engines[k] === e) e.job = null;   // a crashed engine was replaced; the replacement starts free
+    setBusy(); pump();
+  }
+  // marks a photo as failed and tells the user why
+  function failSource(s, err) { s.status = 'error'; s.error = String(err.message || err); if (s.done) { s.done(); s.done = null; } renderStrip(); toast(`${s.name}: ${s.error}`, 7000); refreshEmpty(); }
+
+  // ---------------------------------------------------------------- results
+  /** Builds a print record from one region of an engine result. For a picture-area crop, picture and outer keep both
+   *  crops so "Crop to the picture" can switch between them without analysing again. */
+  async function regionToPrint(r, base) {
+    const region = { quad: r.quad, kind: r.kind, source: r.source, conf: r.conf, partial: r.partial, imageArea: r.imageArea, tilt: r.tilt };
+    const p = Object.assign(base, { region, picture: r.imageArea ? region : null, outer: r.imageArea && r.outer ? r.outer : null, info: r.info, w: r.w, h: r.h, fmt: STATE.fmt, dirty: false });
+    await absorb(p, r);
+    return p;
+  }
+  /** Takes a rendered result into print p: the file, preview and before bitmaps (closing the old ones), the info, and
+   *  a small thumbnail for the strip. */
+  async function absorb(p, r) {
+    if (r.blob) p.blob = r.blob;
+    else if (r.raw) {
+      const c = document.createElement('canvas'); c.width = r.raw.width; c.height = r.raw.height;
+      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.raw.buffer), r.raw.width, r.raw.height), 0, 0);
+      p.blob = await new Promise((res) => c.toBlob(res, STATE.fmt === 'png' ? 'image/png' : 'image/jpeg', 0.92));
+    }
+    if (p.previewBmp && p.previewBmp.close) p.previewBmp.close();
+    p.previewBmp = r.preview;
+    if (!p.previewBmp) { try { p.previewBmp = await createImageBitmap(p.blob, { resizeWidth: Math.min(1600, r.w), resizeQuality: 'high' }); } catch (e) { p.previewBmp = await createImageBitmap(p.blob); } }
+    if (p.beforeBmp && p.beforeBmp.close) p.beforeBmp.close();
+    p.beforeBmp = r.before || null;
+    p.info = r.info; p.w = r.w; p.h = r.h; p.fmt = STATE.fmt;
+    const c = document.createElement('canvas'), s = Math.min(1, 264 / Math.max(p.previewBmp.width, p.previewBmp.height));
+    c.width = Math.max(1, Math.round(p.previewBmp.width * s)); c.height = Math.max(1, Math.round(p.previewBmp.height * s));
+    c.getContext('2d').drawImage(p.previewBmp, 0, 0, c.width, c.height);
+    if (p.thumb) URL.revokeObjectURL(p.thumb);
+    p.thumb = URL.createObjectURL(await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.8)));
+  }
+  /** A photo was processed: its old prints are replaced by the new ones in the same place, keeping the selection. */
+  async function onResult(m) {
+    const s = STATE.srcs.find((x) => x.id === m.id); if (!s) return;
+    const old = STATE.prints.filter((p) => p.srcId === s.id);
+    const wasSel = old.some((p) => p.id === STATE.sel);
+    old.forEach(freePrint);
+    STATE.prints = STATE.prints.filter((p) => p.srcId !== s.id);
+    const insertAt = STATE.prints.length;
+    const fresh = [];
+    for (let k = 0; k < m.regions.length; k++) {
+      fresh.push(await regionToPrint(m.regions[k], { id: uid(), srcId: s.id, index: k, count: m.regions.length, settings: { ...s.settings }, notes: m.notes, scene: m.scene, shown: false }));
+    }
+    STATE.prints.splice(insertAt, 0, ...fresh);
+    s.status = 'done'; s.progress = '';
+    if (!STATE.sel || wasSel || !cur()) STATE.sel = fresh[0] ? fresh[0].id : STATE.sel;
+    if (s.done) { s.done(); s.done = null; }
+    renderStrip(); select(STATE.sel);
+  }
+  // releases a print's bitmaps and thumbnail URL
+  function freePrint(p) { if (p.thumb) URL.revokeObjectURL(p.thumb); for (const k of ['previewBmp', 'beforeBmp']) if (p[k] && p[k].close) p[k].close(); }
+
+  // ---------------------------------------------------------------- re-rendering after edits
+  // edits are debounced per print, so a burst of slider moves becomes one render
+  const timers = new Map();
+  function schedule(p, delay = 320) { clearTimeout(timers.get(p.id)); timers.set(p.id, setTimeout(() => renderPrint(p), delay)); }
+  /** Re-renders print p with its current region and settings. At most one render per print is in flight; a change made
+   *  meanwhile sets p.again and runs next. Returns a promise that settles when the print is up to date. */
+  function renderPrint(p) {
+    if (!p) return Promise.resolve();
+    if (p.pendingReq) { p.again = true; return p.waiting || Promise.resolve(); }
+    const s = srcOf(p), k = engineFor(s);
+    if (k < 0) { p.dirty = true; return Promise.resolve(); }       // re-rendered when an engine is ready
+    s.engine = k; p.engine = k;
+    const req = ++STATE.req; p.pendingReq = req; p.again = false;
+    const msg = { t: 'render', id: p.srcId, req, index: p.index, region: p.region, settings: p.settings, opts: opts() };
+    pendingNeed.set(req, { msg, engine: k });
+    p.waiting = new Promise((res) => { p.resolveWait = res; });
+    post(k, msg);
+    setBusy();
+    return p.waiting;
+  }
+  /** An engine finished a re-render. */
+  async function onRendered(m) {
+    pendingNeed.delete(m.req);
+    const p = STATE.prints.find((x) => x.pendingReq === m.req); if (!p) return;
+    await absorb(p, m.region);
+    p.dirty = false; p.pendingReq = 0; p.fmt = STATE.fmt;   // the app's region stays authoritative (it may have changed meanwhile)
+    const done = p.resolveWait; p.resolveWait = null;
+    // a change made while this render ran is applied next; whoever was waiting waits for that one too
+    if (p.again) { const next = renderPrint(p); if (done) next.then(done); } else if (done) done();
+    setBusy(); renderStrip();
+    if (p.id === STATE.sel) { draw(); describe(p); }
+  }
+  // the progress bar runs while any photo or render is working
+  function setBusy() {
+    const working = STATE.srcs.some((s) => s.status === 'working') || STATE.prints.some((p) => p.pendingReq);
+    el.busy.classList.toggle('on', working);
+  }
+
+  // ---------------------------------------------------------------- strip
+  /** Rebuilds the album strip: one tile per print (or per photo while it waits, works or has failed) with its state,
+   *  Combine box and Remove button, then the Add photos tile. */
+  function renderStrip() {
+    el.strip.textContent = '';
+    const frag = document.createDocumentFragment();
+    let count = 0;
+    for (const s of STATE.srcs) {
+      const prints = STATE.prints.filter((p) => p.srcId === s.id);
+      const items = prints.length ? prints : [null];
+      items.forEach((p, k) => {
+        count++;
+        const li = document.createElement('li');
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'thumb';
+        b.setAttribute('aria-label', p ? `Show ${s.name}${p.count > 1 ? `, print ${p.index + 1} of ${p.count}` : ''}` : s.name);
+        if (p && p.id === STATE.sel) b.setAttribute('aria-current', 'true');
+        if (p && p.thumb) {
+          const im = document.createElement('img'); im.alt = ''; im.onload = () => placeThumbCorners(b, im); im.src = p.thumb; b.append(im);
+          b.onclick = () => select(p.id);
+        } else if (s.preview) { const im = document.createElement('img'); im.src = s.preview.toDataURL('image/jpeg', 0.6); im.alt = ''; im.style.opacity = '.55'; b.append(im); }
+        if (s.status === 'error') { b.title = s.error || ''; b.onclick = () => toast(`${s.name}: ${s.error}`, 7000); }
+        const name = document.createElement('span'); name.className = 'name';
+        name.textContent = s.sample ? 'Sample print' : baseName(s.name) + (p && p.count > 1 ? ` (${p.index + 1})` : '');
+        const st = document.createElement('span'); st.className = 'state';
+        st.textContent = s.status === 'queued' ? (s.retried ? 'Trying again, smaller' : 'Waiting') : s.status === 'working' ? `Cleaning up${s.progress ? `, ${s.progress}` : ''}` : s.status === 'error' ? 'Could not open (tap for why)' : p && p.pendingReq ? 'Updating' : '';
+        const tools = document.createElement('div'); tools.className = 'tools';
+        if (k === 0 && s.status !== 'error') {
+          const lab = document.createElement('label'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!s.checked;
+          cb.onchange = () => { s.checked = cb.checked; updateMerge(); };
+          lab.append(cb, document.createTextNode('Combine')); tools.append(lab);
+        }
+        if (k === 0) { const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Remove'; rm.setAttribute('aria-label', `Remove ${s.name}`); rm.onclick = () => removeSource(s); tools.append(rm); }
+        li.append(b, name, st, tools);
+        frag.append(li);
+      });
+    }
+    const add = document.createElement('li');
+    const tile = document.createElement('button'); tile.type = 'button'; tile.className = 'addtile'; tile.textContent = 'Add photos, or drop them anywhere';
+    tile.onclick = () => el.file.click(); add.append(tile); frag.append(add);
+    el.strip.append(frag);
+    el.albumTitle.textContent = count ? `Your photos (${STATE.prints.length || count})` : 'Your photos';
+    el.dlAll.disabled = !STATE.prints.length || STATE.srcs.some((x) => x.status === 'working' || x.status === 'queued');
+    el.dlAll.textContent = STATE.prints.length > 1 ? `Download all ${STATE.prints.length}` : 'Download all';
+    updateMerge();
+  }
+  /** Places four photo corners round a thumbnail once its size is known. */
+  function placeThumbCorners(b, im) {
+    b.querySelectorAll('.c').forEach((n) => n.remove());
+    const bw = b.clientWidth, bh = b.clientHeight, w = im.clientWidth, h = im.clientHeight;
+    if (!w || !h) return;
+    const x0 = (bw - w) / 2 - 3, y0 = (bh - h) / 2 - 3, x1 = (bw + w) / 2 + 3 - 13, y1 = (bh + h) / 2 + 3 - 13;
+    const clips = ['polygon(0 0,100% 0,0 100%)', 'polygon(0 0,100% 0,100% 100%)', 'polygon(100% 0,100% 100%,0 100%)', 'polygon(0 0,100% 100%,0 100%)'];
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].forEach(([x, y], i) => { const c = document.createElement('i'); c.className = 'c'; c.style.left = `${x}px`; c.style.top = `${y}px`; c.style.clipPath = clips[i]; b.append(c); });
+  }
+  // shows Combine shots when two to five photos are ticked
+  function updateMerge() {
+    const n = STATE.srcs.filter((s) => s.checked && s.status !== 'error').length;
+    el.mergebar.classList.toggle('on', n >= 2);
+    el.mergeCount.textContent = n > 5 ? 'Choose up to five shots of the same print' : `${n} shots of the same print selected`;
+    $('#mergeBtn').disabled = n < 2 || n > 5;
+  }
+  /** Removes a photo, its prints and any copy an engine holds. */
+  function removeSource(s) {
+    STATE.prints.filter((p) => p.srcId === s.id).forEach(freePrint);
+    STATE.prints = STATE.prints.filter((p) => p.srcId !== s.id);
+    STATE.srcs = STATE.srcs.filter((x) => x !== s);
+    engines.forEach((e, k) => { if (e) post(k, { t: 'drop', id: s.id }); });   // any engine may still hold a copy
+    if (!cur()) STATE.sel = STATE.prints[0] ? STATE.prints[0].id : null;
+    renderStrip(); select(STATE.sel);
+  }
+
+  // ---------------------------------------------------------------- selection, panel and notes
+  /** Selects a print: the panel shows its settings, and a pending edit is rendered. */
+  function select(id) {
+    STATE.sel = id; const p = cur();
+    renderStrip(); refreshEmpty();
+    if (!p) { el.caption.textContent = ''; el.notes.textContent = ''; el.steps.textContent = ''; el.dl.disabled = true; draw(); return; }
+    const s = srcOf(p);
+    el.mode.value = s.mode; el.mono.value = ['auto', 'mono', 'color'].includes(p.settings.mono) ? p.settings.mono : 'auto';
+    el.trim.checked = !!p.settings.trimBorder; el.tone.checked = p.settings.tone > 0;
+    el.neg.value = ['color', 'bw'].includes(p.settings.negative) ? p.settings.negative : 'off';
+    for (const [k] of SLIDERS) { const inp = document.getElementById(`s-${k}`); inp.value = Math.round((p.settings[k] || 0) * 100); document.getElementById(`o-${k}`).textContent = inp.value; }
+    el.dl.disabled = false;
+    if (p.dirty) renderPrint(p);
+    describe(p); draw();
+  }
+  /** Fills the caption, the notes line and the "What was done to this photo" list from the render info. */
+  function describe(p) {
+    const s = srcOf(p), i = p.info || {};
+    el.caption.textContent = s.sample ? 'Sample print' : baseName(s.name) + (p.count > 1 ? `, print ${p.index + 1} of ${p.count}` : '');
+    const lines = [];
+    const st = new Set(i.steps || []);
+    if (p.region.imageArea) lines.push(`Cropped to the picture, removing the paper border and album page${Math.abs(p.region.tilt || 0) >= 0.3 ? ` and straightening it by ${Math.abs(p.region.tilt).toFixed(1)} degrees` : ''}`);
+    else if (p.region.source === 'trim') lines.push('Trimmed the album page from the edges (the print runs off the photo, so it was not squared up)');
+    else if (st.has('rectify') && p.region.kind === 'scan') lines.push(`Cut out and straightened from the scan${p.count > 1 ? ` (${p.count} prints found)` : ''}`);
+    else if (st.has('rectify') && p.region.source !== 'full') lines.push('Found the print, squared up the angle and cropped away the background');
+    if (st.has('negative')) lines.push(`Turned the ${i.negative && i.negative.kind === 'bw' ? 'black-and-white' : 'colour'} negative into a positive${st.has('rebate') ? ' and cut off the unexposed film edge' : ''}`);
+    if ([...st].some((x) => x.startsWith('flatten'))) lines.push('Evened out the lighting across the print');
+    if (st.has('descreen') && i.halftone) lines.push(`Removed the newspaper dot pattern (dots ${i.halftone.period.toFixed(1)} pixels apart)`);
+    if (st.has('glare') && i.glare) lines.push('Repaired small glare spots');
+    const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+    if (i.dust && i.dust.pixels) lines.push(`Removed ${pl(i.dust.specks, 'dust speck', 'dust specks')}${i.dust.scratches ? ` and ${pl(i.dust.scratches, 'scratch', 'scratches')}` : ''}`);
+    if (i.color && i.color.mono && st.has('negative')) lines.push('Kept the black-and-white picture neutral grey');
+    else if (i.color && i.color.mono) lines.push(i.color.toned ? 'Black-and-white print: removed stains and colour blotches, then put back the print\'s own warm tone' : i.color.neutral ? 'Black-and-white print: removed the yellow or sepia cast' : 'Black-and-white print: kept its tone');
+    else if (i.color && i.color.evidence && i.color.evidence.E > 0.15) lines.push('Rebalanced colours that had faded unevenly');
+    else if (i.color && !i.color.mono) lines.push('No uneven fading found, so colours were left as they were');
+    lines.push('Restored the range from black to white and the local contrast');
+    if (st.has('trim-border')) lines.push('Trimmed the white border');
+    if (st.has('spots') && i.spots) lines.push(`Removed ${pl(i.spots, 'mark', 'marks')} you pointed out`);
+    if (s.retried) lines.push('Cleaned at a smaller size: the full-size photo needed more memory than this browser allows');
+    el.steps.textContent = '';
+    for (const t of lines) { const li = document.createElement('li'); li.textContent = t; el.steps.append(li); }
+    const extra = (p.notes || []).filter((n) => !/trimmed the visible album/i.test(n) && !(/colour negative/i.test(n) && p.settings.negative && p.settings.negative !== 'off'));
+    const sampleNote = s.sample ? 'Sample: a synthetic yellowed print photographed on an album page, made from a public-domain test image. Add your own photos to replace it. ' : '';
+    el.notes.textContent = sampleNote + (extra.length ? extra.join(' ') : `${lines.length} fixes applied. Compare before and after, or open Fine-tune this photo.`);
+  }
+  /** Builds the fine-tune sliders; moving one updates the selected print and schedules a render. */
+  function buildSliders() {
+    const frag = document.createDocumentFragment();
+    for (const [k, label, help, lo = 0, hi = 100] of SLIDERS) {
+      const lab = document.createElement('label'); lab.className = 'field';
+      const top = document.createElement('span'); const t = document.createElement('span'); t.textContent = label;
+      const out = document.createElement('output'); out.id = `o-${k}`; top.append(t, out);
+      const inp = document.createElement('input'); inp.type = 'range'; inp.min = lo; inp.max = hi; inp.step = 1; inp.id = `s-${k}`;
+      inp.addEventListener('input', () => {
+        out.textContent = inp.value; const p = cur(); if (!p) return; p.settings[k] = inp.value / 100;
+        if (k === 'tone') { el.tone.checked = p.settings.tone > 0; if (p.settings.tone > 0) p.settings.toneLevel = p.settings.tone; }
+        schedule(p);
+      });
+      lab.append(top, inp);
+      if (help) { const sm = document.createElement('small'); sm.textContent = help; lab.append(sm); }
+      frag.append(lab);
+    }
+    el.sliders.append(frag);
+  }
+
+  // ---------------------------------------------------------------- viewer
+  // the message shown in place of the photo
+  function showEmpty(title, text) { el.emptyTitle.textContent = title; el.emptyText.textContent = text; el.empty.hidden = false; el.mount.hidden = true; }
+  /** Picks the message for an empty stage (loading, cleaning up or add photos), or shows the photo. */
+  function refreshEmpty() {
+    if (!anyReady()) { showEmpty('Loading the image engine', 'This takes a few seconds the first time.'); return; }
+    if (cur()) { el.empty.hidden = true; el.mount.hidden = false; return; }
+    if (STATE.srcs.some((s) => s.status === 'working' || s.status === 'queued')) showEmpty('Cleaning up your photo', 'Finding the print, squaring it up, and restoring tones.');
+    else showEmpty('Add your old photos', 'Phone photos of prints or flatbed scans. Drop them anywhere on this page, paste them, or use Add photos.');
+  }
+  // display size that fits the stage, at most twice the image size
+  function fitTo(w, h) {
+    const r = el.well.getBoundingClientRect(), pad = r.width < 520 ? 16 : 30;
+    const s = Math.min((r.width - 2 * pad) / w, (r.height - 2 * pad) / h, 2);
+    return { cw: Math.max(10, Math.floor(w * s)), ch: Math.max(10, Math.floor(h * s)), s };
+  }
+  /** Draws the selected print in the current view: the result; before and after with a divider; the original photo
+   *  with the crop corners; or the result with the spot marks. */
+  function draw() {
+    const p = cur(); const c = el.canvas, ctx = c.getContext('2d');
+    el.croptools.classList.toggle('on', !!p && STATE.view === 'crop');
+    el.spottools.classList.toggle('on', !!p && STATE.view === 'spots');
+    el.canvas.classList.toggle('spotting', !!p && STATE.view === 'spots');
+    const ns = p && p.settings.spots ? p.settings.spots.length : 0;
+    el.spotUndo.disabled = !ns; el.spotClear.disabled = !ns;
+    if (!p) return;
+    const s = srcOf(p), dpr = Math.min(2, window.devicePixelRatio || 1);
+    const crop = STATE.view === 'crop' && s.preview;
+    const src = crop ? s.preview : p.previewBmp; if (!src) return;
+    const { cw, ch } = fitTo(src.width, src.height);
+    c.style.width = `${cw}px`; c.style.height = `${ch}px`; c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.imageSmoothingQuality = 'high';
+    el.mount.classList.toggle('bare', !!crop);
+    STATE.layout = { cw, ch, crop: !!crop, ps: crop ? s.preview.width / s.w : 1, dpr };
+    ctx.drawImage(src, 0, 0, cw, ch);
+    // a result shown for the first time plays the short "developing" animation (not with reduced motion)
+    if (!crop && !p.shown && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      p.shown = true; c.classList.remove('develop'); void c.offsetWidth; c.classList.add('develop');
+    }
+    p.shown = true;
+    // compare: the before picture left of the divider, with a round handle and labels
+    if (STATE.view === 'compare' && p.beforeBmp) {
+      const x = Math.round(STATE.split * cw);
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, x, ch); ctx.clip(); ctx.drawImage(p.beforeBmp, 0, 0, cw, ch); ctx.restore();
+      ctx.fillStyle = '#e9e0ca'; ctx.fillRect(x - 1, 0, 2, ch);
+      ctx.beginPath(); ctx.arc(x, ch / 2, 13, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#262320'; ctx.font = '600 12px "Hanken Grotesk", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('< >', x, ch / 2 + 0.5);
+      ctx.font = '600 13px "Hanken Grotesk", sans-serif'; ctx.textBaseline = 'top';
+      const inset = Math.min(56, Math.max(30, cw * 0.05));
+      label(ctx, 'Before', inset, 12, 'left'); label(ctx, 'After', cw - inset, 12, 'right');
+    }
+    // crop: dim everything outside the quad and draw corner handles (their positions are kept for hit tests)
+    if (crop) {
+      const q = p.region.quad.map(([x, y]) => [x * STATE.layout.ps * cw / src.width, y * STATE.layout.ps * ch / src.height]);
+      ctx.save(); ctx.fillStyle = 'rgba(20,18,16,.55)'; ctx.beginPath(); ctx.rect(0, 0, cw, ch);
+      ctx.moveTo(q[0][0], q[0][1]); for (let i = 3; i >= 0; i--) ctx.lineTo(q[i][0], q[i][1]); ctx.closePath(); ctx.fill('evenodd'); ctx.restore();
+      ctx.strokeStyle = '#e9e0ca'; ctx.lineWidth = 2; ctx.beginPath(); q.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.stroke();
+      for (const [x, y] of q) { ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.fillStyle = '#e9e0ca'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#8e2f3b'; ctx.stroke(); }
+      STATE.layout.q = q;
+    }
+    // spots: a ring for each mark, and a dashed ring at the chosen size that follows the mouse
+    if (STATE.view === 'spots') {
+      const R = (r) => r * Math.max(cw, ch);
+      ctx.lineWidth = 1.5;
+      for (const [x, y, r] of p.settings.spots || []) {
+        ctx.beginPath(); ctx.arc(x * cw, y * ch, R(r), 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(20,18,16,.8)'; ctx.lineWidth = 3; ctx.stroke(); ctx.strokeStyle = '#e9e0ca'; ctx.lineWidth = 1.5; ctx.stroke();
+      }
+      if (STATE.hover) {
+        ctx.beginPath(); ctx.arc(STATE.hover[0], STATE.hover[1], R(STATE.spotSize), 0, Math.PI * 2);
+        ctx.setLineDash([4, 3]); ctx.strokeStyle = '#e9e0ca'; ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
+  }
+  // a small text label on a dark plate
+  function label(ctx, text, x, y, align) {
+    ctx.textAlign = align; const w = ctx.measureText(text).width + 12;
+    ctx.fillStyle = 'rgba(38,35,32,.78)'; ctx.fillRect(align === 'left' ? x - 6 : x - w + 6, y - 4, w, 22);
+    ctx.fillStyle = '#e9e0ca'; ctx.fillText(text, x, y);
+  }
+  // pointer position in canvas CSS pixels
+  function pointerPos(e) { const r = el.canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  // pointer down: move the compare divider, add a spot mark, or pick up the nearest crop corner
+  el.canvas.addEventListener('pointerdown', (e) => {
+    const p = cur(); if (!p || !STATE.layout) return;
+    const [x, y] = pointerPos(e);
+    if (STATE.view === 'compare') { STATE.drag = { type: 'split' }; STATE.split = Math.min(1, Math.max(0, x / STATE.layout.cw)); draw(); }
+    else if (STATE.view === 'spots' && !STATE.layout.crop) {
+      const L = STATE.layout;
+      if (x < 0 || y < 0 || x > L.cw || y > L.ch) return;
+      p.settings.spots = [...(p.settings.spots || []), [+(x / L.cw).toFixed(5), +(y / L.ch).toFixed(5), STATE.spotSize]];
+      draw(); schedule(p, 450);
+    }
+    else if (STATE.view === 'crop' && STATE.layout.q) {
+      let best = -1, bd = 26;
+      STATE.layout.q.forEach(([qx, qy], i) => { const d = Math.hypot(qx - x, qy - y); if (d < bd) { bd = d; best = i; } });
+      if (best >= 0) STATE.drag = { type: 'corner', i: best };
+    }
+    if (STATE.drag) el.canvas.setPointerCapture(e.pointerId);
+  });
+  // pointer move: the hover ring in the spots view, or dragging the divider or a corner (in photo pixels)
+  el.canvas.addEventListener('pointermove', (e) => {
+    const p = cur(); if (!p) return;
+    if (STATE.view === 'spots' && e.pointerType === 'mouse') { STATE.hover = pointerPos(e); draw(); return; }
+    if (!STATE.drag) return;
+    const [x, y] = pointerPos(e), L = STATE.layout;
+    if (STATE.drag.type === 'split') { STATE.split = Math.min(1, Math.max(0, x / L.cw)); draw(); }
+    else if (STATE.drag.type === 'corner') {
+      const s = srcOf(p), sx = s.w / L.cw, sy = s.h / L.ch;
+      const q = p.region.quad.map((v) => v.slice());
+      q[STATE.drag.i] = [Math.min(s.w, Math.max(0, x * sx)), Math.min(s.h, Math.max(0, y * sy))];
+      p.region = { ...p.region, quad: q }; STATE.drag.moved = true; draw();
+    }
+  });
+  // letting go of a moved corner makes it a hand-set crop and re-renders
+  const endDrag = () => {
+    const p = cur();
+    if (p && STATE.drag && STATE.drag.type === 'corner' && STATE.drag.moved) {
+      const s = srcOf(p);
+      p.region = { ...p.region, kind: p.scene === 'flatbed' ? 'scan' : 'phone', source: 'manual', partial: false, imageArea: false };
+      p.picture = null; p.outer = null;   // a hand-set crop is kept; the border option then trims inside it
+      dropSpots(p); void s; renderPrint(p);
+    }
+    STATE.drag = null;
+  };
+  el.canvas.addEventListener('pointerup', endDrag); el.canvas.addEventListener('pointercancel', endDrag);
+  el.canvas.addEventListener('pointerleave', () => { if (STATE.hover) { STATE.hover = null; draw(); } });
+  // spot marks are stored as fractions of the finished picture, so a new crop makes them point at the wrong place
+  function dropSpots(p) {
+    if (!p || !p.settings.spots || !p.settings.spots.length) return;
+    p.settings.spots = []; toast('Spot marks were cleared because the crop changed.');
+  }
+  // spot size, undo and clear
+  el.spottools.querySelectorAll('.sizes button').forEach((b) => b.addEventListener('click', () => {
+    STATE.spotSize = +b.dataset.size;
+    el.spottools.querySelectorAll('.sizes button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  }));
+  el.spotUndo.onclick = () => { const p = cur(); if (!p || !p.settings.spots || !p.settings.spots.length) return; p.settings.spots = p.settings.spots.slice(0, -1); draw(); schedule(p, 0); };
+  el.spotClear.onclick = () => { const p = cur(); if (!p || !p.settings.spots || !p.settings.spots.length) return; p.settings.spots = []; draw(); schedule(p, 0); };
+  // arrow keys move the compare divider
+  el.canvas.addEventListener('keydown', (e) => {
+    if (STATE.view !== 'compare') return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { STATE.split = Math.min(1, Math.max(0, STATE.split + (e.key === 'ArrowLeft' ? -0.05 : 0.05))); draw(); e.preventDefault(); }
+  });
+  // view switcher
+  document.querySelectorAll('.views button').forEach((b) => b.addEventListener('click', () => {
+    STATE.view = b.dataset.view;
+    document.querySelectorAll('.views button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    draw();
+  }));
+  // "Use the whole photo" and "Detect the print again"
+  $('#cropWhole').onclick = () => { const p = cur(); if (!p) return; const s = srcOf(p); p.region = { quad: [[0, 0], [s.w, 0], [s.w, s.h], [0, s.h]], kind: 'full', source: 'full', partial: false, conf: 0 }; p.picture = null; p.outer = null; dropSpots(p); renderPrint(p); draw(); };
+  $('#cropAuto').onclick = () => { const p = cur(); if (!p) return; const s = srcOf(p); dropSpots(p); s.status = 'queued'; s.settings = { ...p.settings }; renderStrip(); pump(); };
+  // redraw when the stage changes size
+  new ResizeObserver(() => draw()).observe(el.well);
+  window.addEventListener('resize', () => renderStrip());
+
+  // ---------------------------------------------------------------- panel controls
+  // "What is this photo?": the photo is analysed again in the chosen mode
+  el.mode.onchange = () => { const p = cur(); if (!p) return; const s = srcOf(p); dropSpots(p); s.mode = el.mode.value; s.settings = { ...p.settings }; s.status = 'queued'; renderStrip(); pump(); };
+  // colour, film negative, crop and tone settings re-render the selected print straight away
+  el.mono.onchange = () => { const p = cur(); if (!p) return; p.settings.mono = el.mono.value; schedule(p, 0); };
+  el.neg.onchange = () => { const p = cur(); if (!p) return; p.settings.negative = el.neg.value; schedule(p, 0); };
+  el.trim.onchange = () => {
+    const p = cur(); if (!p) return; p.settings.trimBorder = el.trim.checked; dropSpots(p);
+    if (p.picture && p.outer) p.region = el.trim.checked ? { ...p.picture } : { ...p.outer };   // picture crop chosen when the photo was analysed
+    schedule(p, 0);
+  };
+  // the tone box remembers the slider level, so ticking it again restores that level
+  el.tone.onchange = () => {
+    const p = cur(); if (!p) return;
+    p.settings.tone = el.tone.checked ? (p.settings.toneLevel || DEF.tone) : 0;
+    if (!el.tone.checked && p.settings.tone > 0) p.settings.toneLevel = p.settings.tone;
+    const inp = document.getElementById('s-tone'); inp.value = Math.round(p.settings.tone * 100); document.getElementById('o-tone').textContent = inp.value;
+    schedule(p, 0);
+  };
+  // "Use these settings for every photo": saved as defaults; other prints update when opened or downloaded
+  $('#applyAll').onclick = () => {
+    const p = cur(); if (!p) return;
+    const { spots, ...shared } = p.settings; void spots;          // spot marks belong to their own photo
+    STATE.defaults = { ...shared }; savePrefs();
+    for (const q of STATE.prints) if (q !== p) { q.settings = { ...shared, spots: q.settings.spots || [] }; q.dirty = true; }
+    for (const s of STATE.srcs) s.settings = { ...shared };
+    toast('Settings saved. Other photos update when you open or download them.');
+  };
+  // Reset: default settings and the automatic picture crop
+  $('#reset').onclick = () => { const p = cur(); if (!p) return; p.settings = { ...DEF }; if (p.picture) p.region = { ...p.picture }; select(p.id); schedule(p, 0); };
+  // file type: prints are encoded again on download
+  el.fmt.onchange = () => { STATE.fmt = el.fmt.value; savePrefs(); for (const p of STATE.prints) if (p.fmt !== STATE.fmt) p.dirty = true; };
+
+  // ---------------------------------------------------------------- saving
+  /** Saves a file through the host's save service when there is one, otherwise as a normal browser download.
+   *  Returns false when nothing was saved. */
+  async function save(blob, filename) {
+    if (downloads) {
+      try { await downloads.save({ filename, data: blob }); return true; }
+      catch (err) {
+        const code = err && err.code;
+        if (code === 'declined') return false;
+        if (code === 'rate_limited') { toast('A save is already waiting for your answer.'); return false; }
+        if (code === 'host_unavailable') { toast('This app cannot save files here. Open the page in a browser to download.', 6000); return false; }
+        toast('Saving is not available in this view.'); return false;
+      }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename;
+    document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+    return true;
+  }
+  // file names: <photo>[-n]-fixed.jpg (or .png)
+  const ext = () => (STATE.fmt === 'png' ? 'png' : 'jpg');
+  function fileName(p) { const s = srcOf(p); return `${s.sample ? 'sample-print' : baseName(s.name)}${p.count > 1 ? `-${p.index + 1}` : ''}-fixed.${ext()}`; }
+  // brings a print's file up to date (settings and file type) before it is saved
+  async function ensure(p) { if (p.dirty || p.fmt !== STATE.fmt || p.pendingReq) { p.dirty = true; await renderPrint(p); } }
+  // Download this photo
+  el.dl.onclick = async () => { const p = cur(); if (!p) return; el.dl.disabled = true; try { await ensure(p); await save(p.blob, fileName(p)); } finally { el.dl.disabled = false; } };
+  // Download all: brings every print up to date (one lane per ready engine), then saves one file or a zip
+  el.dlAll.onclick = async () => {
+    if (!STATE.prints.length) return;
+    el.dlAll.disabled = true;
+    try {
+      const list = STATE.prints.slice(); let next = 0, done = 0;
+      el.dlAll.textContent = `Preparing 1 of ${list.length}`;
+      const lane = async () => { while (next < list.length) { const p = list[next++]; await ensure(p); el.dlAll.textContent = `Preparing ${Math.min(list.length, ++done + 1)} of ${list.length}`; } };
+      await Promise.all(Array.from({ length: Math.max(1, engines.filter((e) => e && e.ready).length) }, lane));
+      if (STATE.prints.length === 1) { await save(STATE.prints[0].blob, fileName(STATE.prints[0])); return; }
+      const used = new Set(), files = STATE.prints.map((p) => { let n = fileName(p), k = 2; while (used.has(n)) n = n.replace(/(\.\w+)$/, `-${k++}$1`); used.add(n); return { name: n, blob: p.blob }; });
+      await save(await zip(files), 'fixed-photos.zip');
+    } finally { renderStrip(); }
+  };
+  // CRC-32 (the zip checksum), table-driven
+  const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+  /** Minimal zip writer: stored entries with UTF-8 names (flag 0x0800), a central directory and the end record. */
+  async function zip(files) {
+    // stored (no compression): JPEG/PNG data does not compress further
+    const parts = [], central = [], enc = new TextEncoder(); let offset = 0;
+    const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff, dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
+    for (const f of files) {
+      const data = new Uint8Array(await f.blob.arrayBuffer()), name = enc.encode(f.name), crc = crc32(data);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true); h.setUint16(10, dt, true); h.setUint16(12, dd, true);
+      h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+      parts.push(h.buffer, name, data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true); c.setUint16(12, dt, true); c.setUint16(14, dd, true);
+      c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+      central.push(c.buffer, name);
+      offset += 30 + name.length + data.length;
+    }
+    const csize = central.reduce((a, b) => a + (b.byteLength !== undefined ? b.byteLength : b.length), 0);
+    const e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, e.buffer], { type: 'application/zip' });
+  }
+
+  // ---------------------------------------------------------------- combining shots (glare)
+  // Combine shots: the ticked photos are decoded at up to 3200 px and merged by one engine into a new photo
+  $('#mergeBtn').onclick = async () => {
+    const chosen = STATE.srcs.filter((s) => s.checked && s.status !== 'error').slice(0, 5);
+    if (chosen.length < 2) return;
+    const id = uid(), name = `Combined from ${chosen.length} shots`;
+    const src = { id, name, file: null, status: 'working', mode: 'auto', settings: { ...STATE.defaults }, checked: false };
+    STATE.srcs.push(src); chosen.forEach((s) => { s.checked = false; }); renderStrip(); setBusy();
+    toast('Lining up the shots and keeping the glare-free parts of each.');
+    try {
+      const decoded = [];
+      for (const s of chosen) decoded.push((await decode(s.file, 3200)).img);
+      let k = engines.findIndex((e) => e && e.ready && !e.job); if (k < 0) k = engines.findIndex((e) => e && e.ready);
+      if (k < 0) throw new Error('The image engine is still starting. Try again in a moment.');
+      const eng = engines[k]; eng.job = id; src.engine = k;
+      try { await new Promise((resolve) => { src.done = resolve; post(k, { t: 'merge', id, imgs: decoded, settingsAll: src.settings, opts: opts() }, decoded.map((d) => d.buffer)); }); }
+      finally { if (engines[k] === eng) eng.job = null; pump(); }
+      if (src.mergeNotes) { const skipped = src.mergeNotes.filter((n) => /skipped|unreliable/.test(n)); if (skipped.length) toast(skipped.join(' '), 7000); }
+    } catch (err) { failSource(src, err); }
+    setBusy();
+  };
+
+  // ---------------------------------------------------------------- input: picker, drop, paste, keys
+  // file picker
+  $('#addBtn').onclick = () => el.file.click();
+  el.file.onchange = () => { addFiles(el.file.files); el.file.value = ''; };
+  // drag and drop anywhere on the page (dragDepth counts nested enter and leave events)
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) { dragDepth++; el.drop.classList.add('on'); e.preventDefault(); } });
+  window.addEventListener('dragover', (e) => { if (el.drop.classList.contains('on')) e.preventDefault(); });
+  window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) el.drop.classList.remove('on'); });
+  window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; el.drop.classList.remove('on'); if (e.dataTransfer) addFiles(e.dataTransfer.files); });
+  // paste photos from the clipboard
+  window.addEventListener('paste', (e) => { const files = Array.from((e.clipboardData && e.clipboardData.files) || []); if (files.length) addFiles(files); });
+  // arrow keys step through the strip
+  el.strip.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const i = STATE.prints.findIndex((p) => p.id === STATE.sel), j = i + (e.key === 'ArrowRight' ? 1 : -1);
+    if (STATE.prints[j]) { select(STATE.prints[j].id); const b = el.strip.querySelector('[aria-current=true]'); if (b) b.focus(); e.preventDefault(); }
+  });
+
+  // ---------------------------------------------------------------- start
+  // restore preferences, build the controls and start the first engine
+  loadPrefs(); el.fmt.value = STATE.fmt; buildSliders(); renderStrip(); refreshEmpty();
+  if (matchMedia('(min-width: 961px)').matches) $('#fine').open = true;   // adjustments in view on larger screens
+  try { startEngine(0); } catch (err) { showEmpty('The image engine failed to start', String(err.message || err)); }
+  // Optional host integration: inside a host page that offers a downloads service (Claude's artifact viewer does),
+  // files are saved through it. In a normal browser window.claude is undefined and downloads work as usual.
+  if (window.claude && typeof window.claude.use === 'function') {
+    window.claude.use('downloads').then((d) => { downloads = d; }, () => { downloads = null; });
+  }
+}
