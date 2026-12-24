@@ -1,0 +1,36 @@
+# What every job but the first needs: Node and Python with the pinned packages, a browser or two, the test photos and the
+# built app.
+name: Set up the tests
+description: Installs the pinned packages and browsers, makes the test photos and builds the app
+inputs:
+  browsers:
+    description: Playwright browsers to install, separated by spaces
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: '26'
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13'
+    - name: Install packages
+      shell: bash
+      run: |
+        npm ci --ignore-scripts --no-audit --no-fund
+        pip install --quiet -r tests/requirements.txt -c tests/constraints.txt
+    - name: Install browsers
+      if: inputs.browsers != ''
+      shell: bash
+      env:
+        BROWSERS: ${{ inputs.browsers }}
+      run: python -m playwright install --with-deps $BROWSERS
+    - name: Make the test photos and build the app
+      shell: bash
+      run: |
+        python tests/make_corpus.py &
+        npm run build && npm run build:debug
+        wait $!
+        python tests/make_negatives.py
+        python tests/make_edge_files.py

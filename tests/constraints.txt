@@ -1,0 +1,7 @@
+# The exact versions the tests are known to pass with, for automatic runs (.github/workflows/tests.yml):
+#   pip install -r tests/requirements.txt -c tests/constraints.txt
+numpy==2.5.5
+opencv-python-headless==4.14.0.94
+pillow==13.0.0
+playwright==1.66.1
+scikit-image==0.26.0

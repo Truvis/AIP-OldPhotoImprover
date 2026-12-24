@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Score pipeline outputs against the corpus ground truth.
 
-Usage: python3 tests/score.py [CORPUS_DIR] [OUT_DIR] [--json SCORES.json]
+Usage: python3 tests/score.py [CORPUS_DIR] [OUT_DIR] [--json SCORES.json] [--check]
        (defaults: tests/corpus and tests/out; run tests/run_corpus.js first)
+       --check exits with an error when a case fails that is not in KNOWN below, or the mean gets clearly worse
 
 For every print in the corpus it reports:
   geometry   IoU of the found outline with the true one, worst corner error, aspect-ratio error
@@ -178,3 +179,15 @@ print(f"\nPOSITIVE mean dE before {np.mean([r['dE_before'] for r in pos]):.2f} -
 print(f"NEGATIVE mean dE after {np.mean([r['dE_after'] for r in neg]):.2f}; failures: {sum(bool(r['fail']) for r in rows)} of {len(rows)} rows")
 if '--json' in sys.argv:
     json.dump(rows, open(sys.argv[sys.argv.index('--json') + 1], 'w'), indent=1)
+if '--check' in sys.argv:
+    # prints that start close to the truth and end slightly further from it (README, How well it works)
+    KNOWN = {'PH03_coffee_cloth', 'PH09_astro_innerline', 'FB02_border_lowcontrast#2'}
+    WORST_MEAN = 5.4                                # 5.18 here; other library versions make a slightly different corpus
+    new = [f"{r['id']}: {r['fail']}" for r in rows if r['fail'] and r['id'] not in KNOWN]
+    mean = np.mean([r['dE_after'] for r in pos])
+    if mean > WORST_MEAN:
+        new.append(f'mean colour difference {mean:.2f}, over {WORST_MEAN}')
+    if len(rows) < 31:
+        new.append(f'only {len(rows)} of 31 results')
+    print('CHECK', 'failed: ' + '; '.join(new) if new else 'passed')
+    sys.exit(1 if new else 0)

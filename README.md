@@ -464,6 +464,13 @@ what it takes, what it returns, and why it works the way it does.
 
 ## Tests
 
+[![Tests](https://github.com/Truvis/AIP-OldPhotoImprover/actions/workflows/tests.yml/badge.svg)](https://github.com/Truvis/AIP-OldPhotoImprover/actions/workflows/tests.yml)
+
+[`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs everything below on every pull request and on `main`:
+the units on the oldest and newest Node, the photo quality scores, the app in Chromium, Firefox and WebKit, and the Docker
+container. It also fails when `docs/` is not what `src/` builds. **Run workflow** on the Actions page tries the
+[old browser versions](#browsers) as well.
+
 The tests use synthetic photos with known right answers, made from public-domain sample images, so no personal photos
 are needed. They need Python 3.10 or newer as well as Node.
 
@@ -482,7 +489,7 @@ Then, with the environment active (these commands are the same in every shell):
 ```
 python tests/make_corpus.py        # the synthetic photos and their ground truth, in tests/corpus/
 npm test                           # edge cases, damaged TIFFs, the server, then every photo; results in tests/out/
-python tests/score.py              # compares the results with the ground truth
+python tests/score.py              # compares the results with the ground truth; --check fails on a new problem
 ```
 
 The scores in [How well it works](#how-well-it-works) come from this run with Python 3.13, NumPy 2.5, OpenCV-Python

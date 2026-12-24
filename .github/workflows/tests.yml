@@ -1,0 +1,134 @@
+# Runs the tests on every pull request and on main. By hand (Actions, Tests, Run workflow) it also tries the old browser
+# versions of tests/browsers, which download about 20 GB.
+#
+# It needs no secrets and may only read the repository. Actions are pinned to a commit, because a tag can be moved.
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      old_browsers:
+        description: Also try the old browser versions
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# a newer push to the same pull request replaces the run before it
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  node:
+    name: Units, Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.17', '26']         # the oldest that is supported, and the one in the container
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: docs/ is what src/ builds
+        run: |
+          npm run build
+          git diff --exit-code --stat -- docs || { echo '::error::docs/ is out of date: run npm run build and commit it'; exit 1; }
+      - run: npm run check:opencv
+      - run: node --test tests/edge_cases.test.js tests/tiff.test.js tests/server.test.mjs
+
+  quality:
+    name: Photo quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: node tests/run_corpus.js --neutral
+      - run: python tests/score.py --check
+      - name: Damaged TIFFs, with the real samples
+        run: node --test tests/tiff.test.js
+
+  browsers:
+    name: App in ${{ matrix.browser }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    env:
+      BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          browsers: chromium ${{ matrix.browser }}      # installing the app is always checked in Chromium
+      - name: Run every suite
+        run: |
+          failed=''
+          for suite in batch controls edge engines monkey negative no_network spots storage webapp; do
+            echo "::group::$suite"
+            timeout 600 python "tests/e2e/$suite.py" || failed="$failed $suite"
+            echo '::endgroup::'
+          done
+          [ -z "$failed" ] || { echo "::error::failed in $BROWSER:$failed"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: pictures-${{ matrix.browser }}
+          path: tests/e2e/out
+          retention-days: 7
+
+  container:
+    name: Docker container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          browsers: chromium
+      - name: Start it as the owner of ./photos
+        run: |
+          printf 'PUID=%s\nPGID=%s\n' "$(id -u)" "$(id -g)" > .env
+          docker compose up --detach --build --wait --wait-timeout 60
+      - run: python tests/e2e/storage.py http://localhost:8080/ photos
+      - name: What the container said
+        if: always()
+        run: docker compose logs
+
+  old-browsers:
+    name: Old versions, ${{ matrix.browser }}
+    if: github.event_name == 'workflow_dispatch' && inputs.old_browsers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make room for the browser images
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - uses: ./.github/actions/setup
+      - run: tests/browsers/run.sh "$ENGINE"
+        env:
+          ENGINE: ${{ matrix.browser }}
