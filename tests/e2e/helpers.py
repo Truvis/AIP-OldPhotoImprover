@@ -2,7 +2,8 @@
 
 The tests drive the debug build (npm run build:debug), which exposes the interface state as window.__fx and the
 engine pool as window.__engines. Chromium comes from Playwright (python -m playwright install chromium); set
-CHROME=/path/to/chrome to use an installed Chrome or Chromium instead.
+CHROME=/path/to/chrome to use an installed Chrome or Chromium instead, or BROWSER=firefox or BROWSER=webkit (Safari's
+engine) to test another browser.
 """
 import base64
 import os
@@ -17,7 +18,8 @@ DEBUG_HTML = ROOT / 'build' / 'fixer.debug.html'
 DOCS = ROOT / 'docs'
 STANDALONE = ROOT / 'dist' / 'fixer.html'
 CORPUS = ROOT / 'tests' / 'corpus'
-OUT = ROOT / 'tests' / 'e2e' / 'out'
+BROWSER = os.environ.get('BROWSER', 'chromium')
+OUT = ROOT / 'tests' / 'e2e' / 'out' / BROWSER
 
 
 def need(path, how):
@@ -50,7 +52,7 @@ def serve(**env):
 
 
 async def launch(p):
-    return await p.chromium.launch(executable_path=os.environ.get('CHROME') or None)
+    return await getattr(p, BROWSER).launch(executable_path=(os.environ.get('CHROME') or None) if BROWSER == 'chromium' else None)
 
 
 def watch(page, logs):
@@ -63,10 +65,12 @@ def errors(logs):
     return [line for line in logs if line.startswith(('error', 'pageerror'))]
 
 
-async def open_app(browser, logs, hash_=''):
-    """A fresh browser context with the debug build loaded; returns (context, page)."""
+async def open_app(browser, logs, hash_='', init=None):
+    """A fresh browser context with the debug build loaded, after running the script init; returns (context, page)."""
     need(DEBUG_HTML, 'run npm run build:debug first')
     context = await browser.new_context(viewport={'width': 1440, 'height': 1000}, accept_downloads=True)
+    if init:
+        await context.add_init_script(init)
     page = await context.new_page()
     watch(page, logs)
     await page.goto(DEBUG_HTML.as_uri() + hash_)

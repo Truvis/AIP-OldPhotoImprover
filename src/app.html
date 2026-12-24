@@ -89,7 +89,7 @@ h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01e
 .views{display:flex;gap:4px;border:1px solid var(--line);border-radius:3px;padding:3px}
 .views button{min-height:38px;padding:0 14px;border:0;background:transparent;border-radius:2px;cursor:pointer;color:var(--dim)}
 .views button[aria-pressed=true]{background:var(--raised);color:var(--cream)}
-.well{position:relative;width:100%;height:min(66vh,760px);min-height:320px;display:grid;place-items:center;touch-action:none}
+.well{position:relative;width:100%;height:min(66vh,760px);min-height:320px;display:grid;place-items:center}
 .mount{position:relative;margin:0;line-height:0;box-shadow:0 2px 0 rgba(0,0,0,.35),0 14px 34px rgba(0,0,0,.5);--c:clamp(20px,3vw,36px)}
 .mount canvas{display:block;background:#efe8d6}
 .mount i,.credits > i{position:absolute;width:var(--c);height:var(--c);background:linear-gradient(135deg,var(--corner-a),var(--corner-b));filter:drop-shadow(0 1px 1.4px rgba(0,0,0,.6));pointer-events:none}
@@ -118,7 +118,10 @@ h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01e
 .sizes{display:flex;gap:4px;border:1px solid var(--line);border-radius:3px;padding:3px}
 .sizes button{min-height:38px;padding:0 14px;border:0;background:transparent;border-radius:2px;cursor:pointer;color:var(--dim)}
 .sizes button[aria-pressed=true]{background:var(--raised);color:var(--cream)}
-canvas.spotting{cursor:crosshair;touch-action:none}
+/* a finger on the picture scrolls the page, except where it drags: sideways for the divider, any way for a corner or mark */
+#view[data-view=compare]{touch-action:pan-y}
+#view[data-view=crop],#view[data-view=spots]{touch-action:none}
+#view[data-view=spots]{cursor:crosshair}
 /* ---- panel: settings for the selected photo */
 .panel{background:var(--raised);border-radius:3px;padding:18px 18px 8px}
 .panel h2{font-size:17px;margin:0 0 10px;font-weight:680}

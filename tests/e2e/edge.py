@@ -4,7 +4,8 @@
 Each scenario runs in a fresh page. They cover: the sample making way for real photos; removing a photo while it is
 being cleaned, or while Download all is preparing it; changing the photo type twice in a row; prints staying in album
 order; transparent, tiny and odd files; file names that differ only by case; damaged saved preferences; an engine that
-crashes on every render, during a download or at the start; the Rotate button; dropping a folder; and the warning before unsaved results are lost.
+crashes on every render, during a download or at the start; the Rotate button; dropping a folder; an older Safari; swiping
+on a phone; and the warning before unsaved results are lost.
 
 Usage: python3 tests/e2e/edge.py [SCENARIO ...]
 Needs: npm run build:debug; python3 tests/make_corpus.py
@@ -18,7 +19,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import Checks, corpus, errors, idle, launch, open_app, out_dir, selected  # noqa: E402
+from helpers import BROWSER, Checks, corpus, errors, idle, launch, open_app, out_dir, selected  # noqa: E402
 
 A, B, C, SCAN = 'PH01_cat_border_wood.png', 'PH02_astro_dark_steepyaw.png', 'FF01_cat_70s_fade.png', 'FB01_three_prints.png'
 NAMES = "window.__fx.srcs.map((s) => s.name)"
@@ -175,6 +176,42 @@ async def folder(page, c, logs, out):
     c.ok(got == ['b1.png', 'b2.png', 'b10.png', 'c.png'], 'a dropped folder adds every photo in it and its subfolders, in name order', ' '.join(got))
 
 
+async def old_safari(page, c, logs, out):
+    c.ok(await page.evaluate("typeof DecompressionStream + typeof OffscreenCanvas") == 'undefinedundefined', 'runs without the features Safari lacks before 16.4')
+    await add(page, C); await idle(page)
+    w, h = await selected(page, 'createImageBitmap(p.blob).then((b) => [b.width, b.height])')
+    c.ok([w, h] == [1400, 931] and await selected(page, "p.blob.type === 'image/jpeg' && !!p.before && !!p.thumb"), 'and cleans a photo all the same', f'{w}x{h}')
+    await page.evaluate("""() => { const f = document.querySelector('#fmt'); f.value = 'png'; f.dispatchEvent(new Event('change')); document.querySelector('#s-contrast').dispatchEvent(new Event('input')); }"""); await idle(page)
+    c.ok(await selected(page, 'p.blob.type') == 'image/png', 'and saves PNG')
+
+
+async def swipe(page, c, logs, out):
+    if BROWSER != 'chromium':
+        print('  info  swipe: real touches can only be sent to Chromium')
+        return
+    await add(page, C); await idle(page)
+    await page.set_viewport_size({'width': 400, 'height': 800})
+    cdp = await page.context.new_cdp_session(page)
+    await cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+
+    async def drag(view, dx, dy):
+        await page.evaluate("(v) => { document.querySelector(`[data-view=${v}]`).click(); scrollTo(0, 150); }", view)
+        await page.wait_for_timeout(200)
+        b = await page.locator('#view').bounding_box()
+        x, y = b['x'] + b['width'] / 2, b['y'] + b['height'] / 2
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+        for i in range(1, 11):
+            await cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x + dx * i / 10, 'y': y + dy * i / 10}]})
+            await page.wait_for_timeout(16)
+        await cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        await page.wait_for_timeout(300)
+        return await page.evaluate('[scrollY - 150, window.__fx.split]')
+    got = {v: (await drag(v, 0, -120))[0] for v in ('result', 'compare', 'crop', 'spots')}
+    c.ok(got['result'] > 60 and got['compare'] > 60 and got['crop'] == 0 and got['spots'] == 0, 'a finger on the picture scrolls the page, except in Crop and Spots', str(got))
+    moved, split = await drag('compare', 90, 0)
+    c.ok(split > 0.6 and moved == 0, 'and moves the divider sideways', f'{split:.2f}')
+
+
 async def unsaved(page, c, logs, out):
     warned = "(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; })()"
     c.ok(not await page.evaluate(warned), 'leaving with only the sample does not warn')
@@ -186,7 +223,11 @@ async def unsaved(page, c, logs, out):
     c.ok(not await page.evaluate(warned), 'and not once they are saved')
 
 
-ALL = [sample, remove_working, remove_download, reanalyse, order, odd_files, prefs, crash_loop, save_at_once, no_engine, rotate, folder, unsaved]
+ALL = [sample, remove_working, remove_download, reanalyse, order, odd_files, prefs, crash_loop, save_at_once, no_engine, rotate, folder, old_safari, swipe, unsaved]
+# old_safari: the page and its engines lose these features before any script runs
+WITHOUT = """for (const k of ['DecompressionStream', 'OffscreenCanvas', 'structuredClone']) delete window[k];
+  const B = Blob; window.Blob = function (parts, o) { return new B(o && o.type === 'text/javascript' ? ['self.OffscreenCanvas = self.structuredClone = undefined;', ...parts] : parts, o); };
+  window.Blob.prototype = B.prototype;"""
 
 
 async def main():
@@ -198,7 +239,7 @@ async def main():
         async def run(f):
             async with turn:
                 logs = []
-                ctx, page = await open_app(browser, logs, '#engines=1')
+                ctx, page = await open_app(browser, logs, '#engines=1', WITHOUT if f is old_safari else None)
                 try:
                     await idle(page); await f(page, c, logs, out)
                     c.ok(not errors(logs), f'{f.__name__}: no console errors', '; '.join(errors(logs))[:200])
