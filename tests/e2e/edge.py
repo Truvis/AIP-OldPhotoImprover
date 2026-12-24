@@ -260,11 +260,10 @@ async def combine_twice(page, c, logs, out):
 
 async def keyboard(page, c, logs, out):
     await add(page, A, C); await idle(page)
-    await page.bring_to_front()             # other scenarios open windows meanwhile, and keys belong to the front one
     await page.focus('#strip li:nth-child(2) .thumb'); await page.keyboard.press('Enter'); await idle(page)
     on = "document.activeElement.getAttribute('aria-label')"
     c.ok(await page.evaluate(on) == f'Show {C}', 'choosing a photo with the keyboard keeps the focus on it', str(await page.evaluate(on)))
-    await page.bring_to_front(); await page.keyboard.press('ArrowLeft'); await idle(page)
+    await page.keyboard.press('ArrowLeft'); await idle(page)
     c.ok(await page.evaluate(on) == f'Show {A}', 'and the arrow keys move it', str(await page.evaluate(on)))
 
 
@@ -316,7 +315,10 @@ async def main():
                 except Exception as e:  # noqa: BLE001  one broken scenario must not hide the others
                     c.ok(False, f'{f.__name__}: {type(e).__name__}', str(e)[:300])
                 await ctx.close()
-        await asyncio.gather(*map(run, wanted))
+        await asyncio.gather(*[run(f) for f in wanted if f is not keyboard])
+        # by itself, once the other pages are closed: Firefox does not let a script move the focus while another page has it
+        if keyboard in wanted:
+            await run(keyboard)
         await browser.close()
     c.finish()
 
