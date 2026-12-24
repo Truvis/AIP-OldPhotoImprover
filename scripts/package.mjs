@@ -29,8 +29,8 @@ Pages, Netlify, Cloudflare Pages, Amazon S3 and similar). There is no server cod
 - Serve it over HTTPS. Browsers only allow installing the app and using it offline (manifest.webmanifest and sw.js)
   on https:// sites, and on http://localhost for testing.
 - It can live at the site's root or in a sub-folder (for example https://example.com/fixer/): every path is relative.
-- Keep the files together. index.html also works on its own when opened from disk, but a hosted copy asks its
-  server for sw.js, manifest.webmanifest and icons/.
+- Keep the files together: the page asks its server for sw.js, manifest.webmanifest and icons/. For one file on its
+  own, use dist/fixer.html (npm run build) instead.
 - If your server does not know the .webmanifest extension, map it to the type application/manifest+json.
 - Photos are processed in the visitor's browser and are never uploaded; the page contacts no other server.
 

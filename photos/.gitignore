@@ -1,0 +1,3 @@
+# the container's photo folder: your photos never go into git
+*
+!.gitignore

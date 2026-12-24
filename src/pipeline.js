@@ -8,10 +8,11 @@
  *   new Session(img)                  holds one decoded photo for repeated analysis and rendering
  *   session.analyze({mode})           finds the print or prints: corner quads, scene type and notes for the user
  *   session.render(region, settings)  produces the cleaned picture for one region
+ *   session.before(region, info, ...)  the same region as it was, framed exactly like that result
  *   mergeShots(imgs)                  combines several shots of one glossy print into one image without glare
  *
  * Order of work in render(): rectify > film negative > lighting > border trim > halftone dots > glare >
- * dust and scratches > marked spots > colour and tone > Lab finishing (denoise, local contrast, vibrance,
+ * dust and scratches > quarter turns > marked spots > colour and tone > Lab finishing (denoise, local contrast, vibrance,
  * sharpening, toning).
  *
  * Methods (full references in README.md, under "How it works"):
@@ -24,6 +25,8 @@
  *
  * Memory: OpenCV.js allocates Mats on its own WebAssembly heap, which the JavaScript garbage collector cannot
  * see. Every Mat must be deleted; scope() below collects them so a single finally block frees them all.
+ * mat.data is a view straight into that heap, and when the heap grows every existing view turns empty without an
+ * error. So: allocate first, then take views, and take them again after any call that may allocate.
  */
 // Universal module wrapper: module.exports in Node (tests), a global FixerPipeline in the worker.
 (function (root, factory) {
@@ -34,12 +37,11 @@
   // The OpenCV.js module, bound once by init(); every function below uses it.
   let cv = null;
   // Pipeline version, reported by the worker in its ready message.
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
 
   /* Default settings for render(). Strengths run 0..1 unless noted. app.js keeps its own copy (DEF) for the
    * controls, so keep the two in step. Settings not listed here:
-   *   spots    [[x, y, r], ...] marks from the Spots tool, as fractions of the finished picture (r of its long side)
-   *   hlModel  colour highlight model, for experiments: 'prop' (default), 'anchor', or anything else for a blend */
+   *   spots    [[x, y, r], ...] marks from the Spots tool, as fractions of the finished picture (r of its long side) */
   const DEFAULTS = Object.freeze({
     mode: 'auto',        // auto | phone | scan | cropped
     negative: 'off',     // off | color | bw: film negatives are turned into positives first
@@ -55,10 +57,10 @@
     sharpen: 0.35,
     brightness: 0,       // -0.5..0.5: mid-tone brightness after restoration (black and white points stay put)
     flatten: 0.8,        // uneven-lighting correction (phone captures only)
-    mono: 'auto',        // auto | mono (black-and-white, tone per `tone`) | color | legacy: neutral, keep
+    mono: 'auto',        // auto | mono (black-and-white, tone per `tone`) | color
     tone: 0.7,           // black-and-white prints: share of the print's own tone (sepia, warm black) put back after clean-up
     trimBorder: true,    // crop off white paper borders where a full-length band is found
-    maxSide: 0,          // 0 = native resolution
+    rotate: 0,           // quarter turns clockwise (0..3)
   });
 
   // ------------------------------------------------------------------ colour LUTs
@@ -77,6 +79,8 @@
   // Fading and toning act on dye density, so colour and tone are corrected in this space.
   const DENS = new Float32Array(256);
   for (let i = 0; i < 256; i++) DENS[i] = -Math.log10(Math.max(S2L[i], 6.3e-4));
+  // Settings used by the stages before the checkpoint in render(); a change to any other setting starts from there.
+  const EARLY = ['negative', 'flatten', 'trimBorder', 'descreen', 'glare', 'dust', 'scratches'];
   // clamp(x, a, b): x limited to a..b; lerp(a, b, t): the value a fraction t of the way from a to b
   const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -130,6 +134,13 @@
   /** A real copy with its own continuous pixels. In OpenCV.js mat.clone() is the bindings' handle clone: it shares the
    *  pixels (and a region of interest stays strided), so writing to it changes the original. */
   function copyOf(m) { const o = new cv.Mat(); m.copyTo(o); return o; }
+
+  /** Mat turned clockwise by a number of quarter turns, as a new Mat in scope S (m itself for no turn). */
+  function turn(m, quarters, S) {
+    const k = ((Math.round(quarters) % 4) + 4) % 4; if (!k) return m;
+    const out = S(new cv.Mat()); cv.rotate(m, out, [cv.ROTATE_90_CLOCKWISE, cv.ROTATE_180, cv.ROTATE_90_COUNTERCLOCKWISE][k - 1]);
+    return out;
+  }
 
   /** First histogram bin at which the running count reaches p * total. */
   function histPercentile(hist, total, p) {
@@ -249,15 +260,14 @@
 
   /** Size of the rectified picture for quad q at the given width / height ratio. The side that is relatively longer
    *  keeps its photographed length and the other follows the ratio; neither axis may exceed 1.3x what was
-   *  photographed (no invented detail), and the long side is capped at maxSide when set. */
-  function outputSize(q, ratio, maxSide) {
+   *  photographed (no invented detail). */
+  function outputSize(q, ratio) {
     const Wmax = Math.max(dist2(q[0], q[1]), dist2(q[3], q[2]));
     const Hmax = Math.max(dist2(q[0], q[3]), dist2(q[1], q[2]));
     let W, H;
     if (Wmax / Hmax >= ratio) { W = Wmax; H = W / ratio; } else { H = Hmax; W = ratio * H; }
     const over = Math.max(W / (1.3 * Wmax), H / (1.3 * Hmax));   // never invent much more detail than was photographed
     if (over > 1) { W /= over; H /= over; }
-    if (maxSide && Math.max(W, H) > maxSide) { const s = maxSide / Math.max(W, H); W *= s; H *= s; }
     return [Math.max(8, Math.round(W)), Math.max(8, Math.round(H))];
   }
 
@@ -421,9 +431,9 @@
       cv.bitwise_or(low, edges, low);
       const labels = S(new cv.Mat()), stats = S(new cv.Mat()), cents = S(new cv.Mat());
       const n = cv.connectedComponentsWithStats(low, labels, stats, cents, 8, cv.CV_32S);
+      const mask = S(new cv.Mat(h, w, cv.CV_8UC1)), md = mask.data;
       const keep = new Uint8Array(n), lab = labels.data32S, cd2 = core.data;
       for (let i = 0; i < N; i++) if (cd2[i] && lab[i]) keep[lab[i]] = 1;
-      const mask = S(new cv.Mat(h, w, cv.CV_8UC1)), md = mask.data;
       for (let i = 0; i < N; i++) md[i] = keep[lab[i]] ? 255 : 0;
       const k = odd(Math.max(3, 0.012 * Math.min(w, h)));
       const ker = S(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k)));
@@ -620,8 +630,9 @@
       quadCandidatesFromContours(th, 0.05 * A, cands, 'otsu-');
       // "not table" segmentation from the border colour model (textured tables)
       if (tp) {
-        const nt = S(new cv.Mat(H, W, cv.CV_8UC1)), nd = nt.data;
+        const nt = S(new cv.Mat(H, W, cv.CV_8UC1));
         for (const thr of [0.06, 0.15]) {
+          const nd = nt.data;
           for (let i = 0; i < A; i++) nd[i] = tp.P[i] < thr ? 255 : 0;
           cv.morphologyEx(nt, nt, cv.MORPH_OPEN, k3, new cv.Point(-1, -1), 2);
           const kc = S(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(odd(0.02 * Math.min(W, H)), odd(0.02 * Math.min(W, H)))));
@@ -729,17 +740,20 @@
 
   // ------------------------------------------------------------------ session (holds the decoded source)
   /** One decoded photo: the full-resolution RGB Mat plus working copies built on first use (a 1000 px copy for
-   *  detection and a lightly blurred grey copy for edge refinement). Call dispose() to free the engine memory;
+   *  detection and a lightly blurred grey copy for edge refinement), and the checkpoint of the last render (see
+   *  render). Call dispose() to free the engine memory;
    *  worker.js keeps a small most-recently-used set of sessions. */
   class Session {
     constructor(img) {
       if (!cv) throw new Error('FixerPipeline.init(cv) first');
       this.src = toRGB(img);
       this.width = this.src.cols; this.height = this.src.rows;
-      this._small = null; this._gray = null;
+      this._small = null; this._gray = null; this._point = null;
     }
     // frees every Mat this session holds; safe to call twice
-    dispose() { for (const k of ['src', '_small', '_gray']) if (this[k]) { try { this[k].delete(); } catch (e) {} this[k] = null; } }
+    dispose() { this.forget(); for (const k of ['src', '_small', '_gray']) if (this[k]) { try { this[k].delete(); } catch (e) {} this[k] = null; } }
+    // drops the render checkpoint
+    forget() { if (this._point) { this._point.mat.delete(); this._point = null; } }
     // 1000 px working copy for detection; this._sscale = small size / full size
     small() { if (!this._small) { const r = resizeMax(this.src, 1000); this._small = r.mat; this._sscale = r.scale; } return this._small; }
     // full-resolution grey, blurred 3x3 (sigma 0.8), for sub-pixel edge refinement
@@ -777,6 +791,7 @@
       let framePQ, frameBL;
       const borderLinesOfFrame = () => { if (frameBL === undefined) frameBL = findBorderLines(this.src); return frameBL; };
       const insidePicture = (q) => {
+        if (polyArea(q) >= 0.7 * W * H) return false;      // passes the size test below whatever the frame: skip the search
         if (framePQ === undefined) {
           const bl = borderLinesOfFrame();
           framePQ = bl && bl.sides.some((c) => c && c.kind === 'paper') ? pictureQuad(bl, W, H) : null;
@@ -851,8 +866,6 @@
           const fbl = borderLinesOfFrame();
           const fpq = fbl && fbl.sides.some((c) => c && c.kind === 'paper') ? pictureQuad(fbl, W, H) : null;
           const det = detectPhoneQuad(small, tp, { skipGrabCut: !!fpq && polyArea(fpq.quad) >= 0.75 * W * H });
-          // kept for debugging: the other outlines that were considered
-          this._lastCandidates = det.candidates;
           let ok = false;
           if (det.best && det.best.score >= 0.5) {
             const q = scaleQuad(det.best.quad, 1 / s);
@@ -901,113 +914,28 @@
     /** Render one region with the given settings. Returns {image, info}.
      *  Missing settings fall back to DEFAULTS. image is RGBA; info.steps lists what was applied, in order, info.ms
      *  the time per stage, and the other info fields carry the measurements behind the interface's "What was done
-     *  to this photo" list. debug = true also returns the dust mask (used by the tests). */
+     *  to this photo" list. debug = true also returns the dust mask (used by the tests).
+     *  The picture after the early stages is kept as a checkpoint, so an edit to the marks, colour or finishing starts
+     *  there and skips the slow half of the work. The result is the same either way (tests/edge_cases.test.js). */
     render(region, settings = {}, debug = false) {
-      const st = { ...DEFAULTS, ...settings };
-      const S = scope(), info = { steps: [], ms: {} };
+      const st = { ...DEFAULTS, ...settings }, S = scope();
       // records how long a stage took, in info.ms
       const tick = (k, t) => { info.ms[k] = Date.now() - t; };
+      let info = { steps: [], ms: {} };
       try {
-        const W = this.width, H = this.height;
+        const key = JSON.stringify([region.quad, region.kind, region.source, !!region.partial, !!region.imageArea, EARLY.map((k) => st[k])]);
+        let rect, border, halftone;
+        if (!debug && this._point && this._point.key === key) {
+          ({ border, halftone } = this._point); info = structuredClone(this._point.info); rect = S(copyOf(this._point.mat));
+        } else {
+          ({ rect, border, halftone } = this._early(region, st, info, S, debug));
+          if (!debug) { this.forget(); this._point = { key, mat: copyOf(rect), border, halftone, info: structuredClone(info) }; }
+        }
+
         let t = Date.now();
-        // 1. Rectify: warp the quad to an upright rectangle. The shape comes from Zhang & He for whole prints in phone
-        //    photos (snapped to common print sizes) and from the mean side lengths otherwise. A full-frame region at
-        //    native size is a plain copy.
-        const q = region.quad.map((p) => [clamp(p[0], 0, W), clamp(p[1], 0, H)]);
-        const isFull = region.kind === 'full' || (region.source === 'full');
-        let rect, Minv = null, M = null;
-        if (isFull && !st.maxSide) { rect = S(copyOf(this.src)); info.aspect = { ratio: W / H, method: 'full' }; }
-        else {
-          let asp;
-          if (region.kind === 'phone' && !isFull && !region.partial) asp = zhangAspect(q, W, H);
-          else asp = { ratio: (dist2(q[0], q[1]) + dist2(q[3], q[2])) / (dist2(q[0], q[3]) + dist2(q[1], q[2])), method: 'sides' };
-          const sn = region.kind === 'phone' && !isFull && !region.partial ? snapRatio(asp.ratio) : { ratio: asp.ratio, snapped: false };
-          info.aspect = { ...asp, ratio: sn.ratio, raw: asp.ratio, snapped: sn.snapped };
-          const [ow, oh] = outputSize(q, sn.ratio, st.maxSide);
-          const srcPts = S(cv.matFromArray(4, 1, cv.CV_32FC2, q.flat()));
-          const dstPts = S(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, ow, 0, ow, oh, 0, oh]));
-          M = S(cv.getPerspectiveTransform(srcPts, dstPts));
-          Minv = S(cv.getPerspectiveTransform(dstPts, srcPts));
-          rect = S(new cv.Mat());
-          cv.warpPerspective(this.src, rect, M, new cv.Size(ow, oh), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-          info.steps.push('rectify');
-        }
-        tick('rectify', t);
-        // 2. Film negative (only when the user chooses it): invert, and crop the unexposed film rebate if one is found.
-        if (st.negative === 'color' || st.negative === 'bw') {
-          t = Date.now();
-          const neg = invertNegative(rect, st.negative);
-          if (neg) {
-            info.negative = neg; info.steps.push('negative');
-            const c = neg.crop;
-            if (c && (c.x || c.y || c.w < rect.cols || c.h < rect.rows)) {
-              const roi = rect.roi(new cv.Rect(c.x, c.y, c.w, c.h)); rect = S(copyOf(roi)); roi.delete(); info.steps.push('rebate');
-            }
-          }
-          tick('negative', t);
-        }
-        const ctx = { region, border: null, isPhone: region.kind === 'phone' && !isFull };
-
-        t = Date.now();
-        // 3. The print's white border (a reference for lighting and paper white), then even lighting for phone photos.
-        //    A picture-area crop has no border or table left to measure, so it is not flattened.
-        const pb = detectPrintBorder(rect);
-        ctx.border = pb && !pb.partial ? pb : null;
-        ctx.borderSides = pb ? pb.sides : null;
-        info.border = pb ? { width: pb.width || 0, lum: pb.lum || 0, sides: pb.sides, partial: !!pb.partial } : null;
-        if (st.flatten > 0 && ctx.isPhone && !region.imageArea) {
-          const field = ctx.border ? fieldFromBorder(rect, ctx.border) : fieldFromSurround(this.small(), this._sscale, q, rect.cols, rect.rows);
-          if (field) { applyGain(rect, field, st.flatten); info.steps.push(ctx.border ? 'flatten:border' : 'flatten:surround'); info.flatten = field.stats; }
-        }
-        tick('flatten', t);
-
-        // 4. Crop off the paper border now, so tone and colour are judged on the picture alone.
-        let trimmed = false;
-        t = Date.now();
-        if (st.trimBorder && !region.imageArea) {
-          const bl = findBorderLines(rect);
-          const pq = bl && bl.sides.some(Boolean) ? pictureQuad(bl, rect.cols, rect.rows, true) : null;
-          if (pq) {
-            const qx = pq.quad.map((p) => p[0]), qy = pq.quad.map((p) => p[1]);
-            const x0 = Math.ceil(Math.max(qx[0], qx[3])), x1 = Math.floor(Math.min(qx[1], qx[2]));
-            const y0 = Math.ceil(Math.max(qy[0], qy[1])), y1 = Math.floor(Math.min(qy[2], qy[3]));
-            if (x1 - x0 >= 0.4 * rect.cols && y1 - y0 >= 0.4 * rect.rows) {
-              { const roi = rect.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0)); rect = S(copyOf(roi)); roi.delete(); } trimmed = true;
-              info.steps.push('trim-border'); info.trim = { sides: bl.sides.map((c) => (c ? c.kind : null)), box: [x0, y0, x1, y1] };
-            }
-          }
-        }
-        if (region.imageArea) info.steps.push('picture-area');
-        tick('trim', t);
-
-        t = Date.now();
-        // 5. Newspaper and magazine dots, only when a halftone screen is detected.
-        if (st.descreen > 0) {
-          const ht = detectHalftone(rect);
-          if (ht) { info.halftone = { ...ht, ...descreen(rect, ht.period, st.descreen) }; ctx.halftone = ht; info.steps.push('descreen'); }
-        }
-        tick('descreen', t);
-
-        t = Date.now();
-        // 6. Single-shot glare repair (off by default; phone photos without a halftone screen).
-        if (st.glare > 0 && ctx.isPhone && !ctx.halftone) {
-          const g = repairGlare(rect, st.glare);
-          if (g) { info.glare = g; if (g.repaired) info.steps.push('glare'); }
-        }
-        tick('glare', t);
-
-        t = Date.now();
-        // 7. Dust, specks and scratches.
-        if (st.dust > 0 || st.scratches > 0) {
-          const dres = removeDust(rect, st.dust, st.scratches, debug);
-          info.dust = dres.stats; if (dres.stats.pixels) info.steps.push('dust');
-          if (debug && dres.mask) info.dustMask = dres.mask;
-        }
-        tick('dust', t);
-
-        // 8. Marks the user tapped in the Spots view.
+        // 8. Quarter turns, then the marks the user tapped in the Spots view (placed on the turned picture).
+        if (st.rotate) { rect = turn(rect, st.rotate, S); info.steps.push('rotate'); }
         if (Array.isArray(st.spots) && st.spots.length) {
-          t = Date.now();
           const n = healSpots(rect, st.spots);
           if (n) { info.spots = n; info.steps.push('spots'); }
           tick('spots', t);
@@ -1015,8 +943,8 @@
 
         t = Date.now();
         // 9. Colour and tone. The white border is the paper-white reference only while it is still in the picture.
-        const cres = restoreColor(rect, st, trimmed || region.imageArea ? null : ctx.border);
-        cres.halftonePeriod = ctx.halftone ? ctx.halftone.period : 0;
+        const cres = restoreColor(rect, st, border);
+        cres.halftonePeriod = halftone ? halftone.period : 0;
         info.color = cres; info.steps.push(cres.mono ? 'mono' : 'colour');
         tick('color', t);
 
@@ -1031,6 +959,138 @@
         info.size = [image.width, image.height];
         return { image, info };
       } finally { S.free(); }
+    }
+
+    /** The plain "before" picture for a render: nothing corrected, but cropped, squared up and turned exactly like the
+     *  result, whose info and settings are given, so a before/after slider lines up. A negative is shown as its plain
+     *  inversion. At most maxSide pixels on the long side. */
+    before(region, info, settings, maxSide) {
+      const S = scope();
+      try {
+        const { size: [ow, oh], box: [x0, y0, x1, y1] } = info.frame, s = Math.min(1, maxSide / Math.max(x1 - x0, y1 - y0));
+        // shrinking by more than about half in one warp would skip pixels: start from a half-size copy
+        const f = s < 0.6 ? 0.5 : 1; let src = this.src;
+        if (f < 1) { src = S(new cv.Mat()); cv.resize(this.src, src, new cv.Size(0, 0), f, f, cv.INTER_AREA); }
+        const q = region.quad.map((p) => [f * clamp(p[0], 0, this.width), f * clamp(p[1], 0, this.height)]);
+        const to = [[0, 0], [ow, 0], [ow, oh], [0, oh]].map(([x, y]) => [(x - x0) * s, (y - y0) * s]);
+        const M = S(cv.getPerspectiveTransform(S(cv.matFromArray(4, 1, cv.CV_32FC2, q.flat())), S(cv.matFromArray(4, 1, cv.CV_32FC2, to.flat()))));
+        let out = S(new cv.Mat());
+        cv.warpPerspective(src, out, M, new cv.Size(Math.max(1, Math.round((x1 - x0) * s)), Math.max(1, Math.round((y1 - y0) * s))), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+        if (info.negative) applyNegative(out, info.negative);
+        if (settings.rotate) out = turn(out, settings.rotate, S);
+        return toImageData(out);
+      } finally { S.free(); }
+    }
+
+    /** Stages 1 to 7 of render(): everything up to dust and scratches. Adds to info, and collects its Mats in scope S.
+     *  Returns {rect: the picture so far, border: the print's white border while it is still in the picture (or null),
+     *  halftone: the screen that was removed (or null)}. Of the settings it may use only EARLY. info.frame records which
+     *  part of the squared-up print was kept, for before(). */
+    _early(region, st, info, S, debug) {
+      const tick = (k, t) => { info.ms[k] = Date.now() - t; };
+      const W = this.width, H = this.height;
+      let t = Date.now();
+      // 1. Rectify: warp the quad to an upright rectangle. The shape comes from Zhang & He for whole prints in phone
+      //    photos (snapped to common print sizes) and from the mean side lengths otherwise. A full-frame region at
+      //    native size is a plain copy.
+      const q = region.quad.map((p) => [clamp(p[0], 0, W), clamp(p[1], 0, H)]);
+      const isFull = region.kind === 'full' || region.source === 'full', isPhone = region.kind === 'phone' && !isFull;
+      let rect;
+      if (isFull) { rect = S(copyOf(this.src)); info.aspect = { ratio: W / H, method: 'full' }; }
+      else {
+        const whole = isPhone && !region.partial;
+        const asp = whole ? zhangAspect(q, W, H)
+          : { ratio: (dist2(q[0], q[1]) + dist2(q[3], q[2])) / (dist2(q[0], q[3]) + dist2(q[1], q[2])), method: 'sides' };
+        const sn = whole ? snapRatio(asp.ratio) : { ratio: asp.ratio, snapped: false };
+        info.aspect = { ...asp, ratio: sn.ratio, raw: asp.ratio, snapped: sn.snapped };
+        const [ow, oh] = outputSize(q, sn.ratio);
+        const srcPts = S(cv.matFromArray(4, 1, cv.CV_32FC2, q.flat()));
+        const dstPts = S(cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, ow, 0, ow, oh, 0, oh]));
+        const M = S(cv.getPerspectiveTransform(srcPts, dstPts));
+        rect = S(new cv.Mat());
+        cv.warpPerspective(this.src, rect, M, new cv.Size(ow, oh), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+        info.steps.push('rectify');
+      }
+      const frame = info.frame = { size: [rect.cols, rect.rows], box: [0, 0, rect.cols, rect.rows] };
+      const crop = (x0, y0, x1, y1) => {
+        const roi = rect.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0)); rect = S(copyOf(roi)); roi.delete();
+        const [a, b] = frame.box; frame.box = [a + x0, b + y0, a + x1, b + y1];
+      };
+      tick('rectify', t);
+
+      // 2. Film negative (only when the user chooses it): invert, and crop the unexposed film rebate if one is found.
+      if (st.negative === 'color' || st.negative === 'bw') {
+        t = Date.now();
+        const neg = invertNegative(rect, st.negative);
+        if (neg) {
+          info.negative = neg; info.steps.push('negative');
+          const c = neg.crop;
+          if (c && (c.x || c.y || c.w < rect.cols || c.h < rect.rows)) { crop(c.x, c.y, c.x + c.w, c.y + c.h); info.steps.push('rebate'); }
+        }
+        tick('negative', t);
+      }
+
+      t = Date.now();
+      // 3. The print's white border (a reference for lighting and paper white), then even lighting for phone photos.
+      //    A picture-area crop has no border or table left to measure, so it is not flattened.
+      const pb = detectPrintBorder(rect), border = pb && !pb.partial ? pb : null;
+      info.border = pb ? { width: pb.width || 0, lum: pb.lum || 0, sides: pb.sides, partial: !!pb.partial } : null;
+      if (st.flatten > 0 && isPhone && !region.imageArea) {
+        const field = border ? fieldFromBorder(rect, border) : fieldFromSurround(this.small(), this._sscale, q, rect.cols, rect.rows);
+        if (field) { applyGain(rect, field, st.flatten); info.steps.push(border ? 'flatten:border' : 'flatten:surround'); info.flatten = field.stats; }
+      }
+      tick('flatten', t);
+
+      // 4. Crop off the paper border now, so tone and colour are judged on the picture alone.
+      let trimmed = false;
+      t = Date.now();
+      if (st.trimBorder && !region.imageArea) {
+        const bl = findBorderLines(rect);
+        const pq = bl && bl.sides.some(Boolean) ? pictureQuad(bl, rect.cols, rect.rows, true) : null;
+        if (pq) {
+          const qx = pq.quad.map((p) => p[0]), qy = pq.quad.map((p) => p[1]);
+          const x0 = Math.ceil(Math.max(qx[0], qx[3])), x1 = Math.floor(Math.min(qx[1], qx[2]));
+          const y0 = Math.ceil(Math.max(qy[0], qy[1])), y1 = Math.floor(Math.min(qy[2], qy[3]));
+          if (x1 - x0 >= 0.4 * rect.cols && y1 - y0 >= 0.4 * rect.rows) {
+            crop(x0, y0, x1, y1); trimmed = true;
+            info.steps.push('trim-border'); info.trim = { sides: bl.sides.map((c) => (c ? c.kind : null)), box: [x0, y0, x1, y1] };
+          }
+        }
+      }
+      if (region.imageArea) info.steps.push('picture-area');
+      if (region.imageArea || (st.trimBorder && (trimmed || !isFull))) {
+        // border crops may be out by a few pixels of the 700 px copy; other outlines were refined at full size
+        const [t0, r0, b0, l0] = paperSlivers(rect, trimmed || region.imageArea ? 0.01 : 0.003);
+        if (t0 || r0 || b0 || l0) { crop(l0, t0, rect.cols - r0, rect.rows - b0); info.sliver = [t0, r0, b0, l0]; }
+      }
+      tick('trim', t);
+
+      t = Date.now();
+      // 5. Newspaper and magazine dots, only when a halftone screen is detected.
+      let halftone = null;
+      if (st.descreen > 0) {
+        halftone = detectHalftone(rect);
+        if (halftone) { info.halftone = { ...halftone, ...descreen(rect, halftone.period, st.descreen) }; info.steps.push('descreen'); }
+      }
+      tick('descreen', t);
+
+      t = Date.now();
+      // 6. Single-shot glare repair (off by default; phone photos without a halftone screen).
+      if (st.glare > 0 && isPhone && !halftone) {
+        const g = repairGlare(rect, st.glare);
+        if (g) { info.glare = g; if (g.repaired) info.steps.push('glare'); }
+      }
+      tick('glare', t);
+
+      t = Date.now();
+      // 7. Dust, specks and scratches.
+      if (st.dust > 0 || st.scratches > 0) {
+        const dres = removeDust(rect, st.dust, st.scratches, debug);
+        info.dust = dres.stats; if (dres.stats.pixels) info.steps.push('dust');
+        if (debug && dres.mask) info.dustMask = dres.mask;
+      }
+      tick('dust', t);
+      return { rect, border: trimmed || region.imageArea ? null : border, halftone };
     }
   }
 
@@ -1099,19 +1159,16 @@
       const r = resizeMax(rgb, 700), sm = S(r.mat), w = sm.cols, h = sm.rows, N = w * h;
       if (Math.min(w, h) < 80) return null;
       const lab = S(new cv.Mat()); cv.cvtColor(sm, lab, cv.COLOR_RGB2Lab);
-      const ld = lab.data;
-      const Lf = S(new cv.Mat(h, w, cv.CV_32FC1)); { const d = Lf.data32F; for (let i = 0; i < N; i++) d[i] = ld[3 * i]; }
+      const Lf = S(new cv.Mat(h, w, cv.CV_32FC1)); { const d = Lf.data32F, ld = lab.data; for (let i = 0; i < N; i++) d[i] = ld[3 * i]; }
       cv.GaussianBlur(Lf, Lf, new cv.Size(0, 0), 1.0);
       const lap = S(new cv.Mat()); cv.Laplacian(Lf, lap, cv.CV_32F, 3);
       const L = Float32Array.from(Lf.data32F), T = Float32Array.from(lap.data32F).map(Math.abs);
-      const A = new Uint8Array(N), B = new Uint8Array(N); for (let i = 0; i < N; i++) { A[i] = ld[3 * i + 1]; B[i] = ld[3 * i + 2]; }
+      const A = new Uint8Array(N), B = new Uint8Array(N), ld = lab.data; for (let i = 0; i < N; i++) { A[i] = ld[3 * i + 1]; B[i] = ld[3 * i + 2]; }
       const view = (src, side) => {
         const Wv = side % 2 === 0 ? w : h, Hv = side % 2 === 0 ? h : w, out = new src.constructor(N);
-        for (let y = 0; y < Hv; y++) for (let x = 0; x < Wv; x++) {
-          const ox = side === 0 ? x : side === 1 ? w - 1 - y : side === 2 ? w - 1 - x : y;
-          const oy = side === 0 ? y : side === 1 ? x : side === 2 ? h - 1 - y : h - 1 - x;
-          out[y * Wv + x] = src[oy * w + ox];
-        }
+        // index of the turned copy's first pixel in src, and the steps along its rows and columns
+        const o = [0, w - 1, N - 1, N - w][side], dx = [1, w, -1, -w][side], dy = [w, -1, -w, 1][side];
+        for (let y = 0, k = 0; y < Hv; y++) for (let x = 0, i = o + y * dy; x < Wv; x++, i += dx) out[k++] = src[i];
         return out;
       };
       const sides = [0, 1, 2, 3].map((side) => borderWalk(view(L, side), view(A, side), view(B, side), view(T, side), side % 2 === 0 ? w : h, side % 2 === 0 ? h : w));
@@ -1238,6 +1295,31 @@
     const q = [X(uL, vT), X(uR, vT), X(uR, vB), X(uL, vB)].map(([x, y]) => [clamp(x / bl.s, 0, W), clamp(y / bl.s, 0, H)]);
     if (!isConvex(q) || polyArea(q) < 0.3 * W * H) return null;
     return { quad: q, phi };
+  }
+
+  /** Paper (or white scanner lid) left along the edges of a cropped picture. Border lines are found on a 700 px copy, so
+   *  at full size a crop can be a few pixels short and leave a thin white line, or a thin wedge when the print is
+   *  turned a little. For each
+   *  side: when part of the outermost line is one bright paper colour, and that colour is gone within reach (a share of
+   *  the picture's size), the lines up to there are cut. A bright sky or wall carries on further in and is left alone.
+   *  Returns the lines to cut: [top, right, bottom, left]. */
+  function paperSlivers(rgb, reach) {
+    const W = rgb.cols, H = rgb.rows, d = rgb.data, K = Math.max(3, Math.round(reach * Math.max(W, H))), far = Math.max(8, K);
+    if (Math.min(W, H) < 12 * far) return [0, 0, 0, 0];
+    return [0, 1, 2, 3].map((side) => {
+      const len = side % 2 ? H : W, step = Math.max(1, Math.round(0.9 * len / 500)), at = [];
+      for (let t = Math.round(0.05 * len); t < 0.95 * len; t += step) at.push(t);
+      const line = (k) => at.map((t) => 3 * (side === 0 ? k * W + t : side === 1 ? t * W + W - 1 - k : side === 2 ? (H - 1 - k) * W + t : t * W + k));
+      const bright = line(0).filter((i) => { const hi = Math.max(d[i], d[i + 1], d[i + 2]), lo = Math.min(d[i], d[i + 1], d[i + 2]); return hi >= 150 && lo >= 120 && hi - lo <= 60; });
+      if (bright.length < 0.08 * at.length) return 0;
+      const paper = [0, 1, 2].map((c) => median(bright.map((i) => d[i + c])));
+      // share of a line that is this paper colour, against the picture's own share of it further in
+      const share = (k) => line(k).filter((i) => Math.max(Math.abs(d[i] - paper[0]), Math.abs(d[i + 1] - paper[1]), Math.abs(d[i + 2] - paper[2])) <= 24).length / at.length;
+      const own = median([1.5, 2, 2.5, 3].map((f) => share(Math.round(f * far))));
+      if (share(0) - own < 0.07) return 0;
+      let k = 1; while (k <= K && share(k) > own + 0.04) k++;
+      return k > K ? 0 : k + Math.max(1, Math.round(K / 7));      // and the blurred step between paper and picture
+    });
   }
 
   // ------------------------------------------------------------------ halftone (printed screen) removal
@@ -1491,13 +1573,14 @@
   function repairGlare(rgb, strength) {
     const S = scope();
     try {
-      const w = rgb.cols, h = rgb.rows, N = w * h, d = rgb.data;
-      const core = S(new cv.Mat(h, w, cv.CV_8UC1)), cd = core.data;
+      const w = rgb.cols, h = rgb.rows, N = w * h;
+      const core = S(new cv.Mat(h, w, cv.CV_8UC1)), cd = core.data; let d = rgb.data;
       let cnt = 0;
       for (let p = 0, i = 0; p < N; p++, i += 3) { const mn = Math.min(d[i], d[i + 1], d[i + 2]); if (mn >= 246) { cd[p] = 255; cnt++; } else cd[p] = 0; }
       if (!cnt) return { repaired: false, frac: 0 };
       const labels = S(new cv.Mat()), stats = S(new cv.Mat()), cents = S(new cv.Mat());
       const n = cv.connectedComponentsWithStats(core, labels, stats, cents, 8, cv.CV_32S);
+      d = rgb.data;
       const sd = stats.data32S, keep = new Uint8Array(n);
       const minA = Math.max(12, 0.00012 * N), maxA = 0.03 * N;
       let kept = 0, keptArea = 0;
@@ -1523,10 +1606,10 @@
       }
       const frac = keptArea / N;
       if (!kept) return { repaired: false, frac: 0 };
-      const lab = labels.data32S, mask = S(new cv.Mat(h, w, cv.CV_8UC1)), md = mask.data;
+      const mask = S(new cv.Mat(h, w, cv.CV_8UC1)), gray = S(new cv.Mat(h, w, cv.CV_8UC1));
+      let md = mask.data, gr = gray.data; const lab = labels.data32S; d = rgb.data;
       for (let p = 0; p < N; p++) md[p] = keep[lab[p]] ? 255 : 0;
       // grow into the halo: pixels much brighter (min channel) than their wide neighbourhood
-      const gray = S(new cv.Mat(h, w, cv.CV_8UC1)), gr = gray.data;
       for (let p = 0, i = 0; p < N; p++, i += 3) gr[p] = Math.min(d[i], d[i + 1], d[i + 2]);
       const gsm = S(resizeMax(gray, 400).mat), bgs = S(new cv.Mat()), bg = S(new cv.Mat());
       cv.medianBlur(gsm, bgs, odd(0.06 * Math.min(gsm.cols, gsm.rows)));
@@ -1535,6 +1618,7 @@
       const dtm = S(new cv.Mat()); cv.distanceTransform(inv, dtm, cv.DIST_L2, 3);
       const dd2 = dtm.data32F, bgd = bg.data, R = Math.sqrt(keptArea / kept) * 0.6 + 3;
       const thr = 26 - 14 * strength;
+      md = mask.data; gr = gray.data;
       for (let p = 0; p < N; p++) if (!md[p] && dd2[p] <= R && gr[p] - bgd[p] > thr) md[p] = 255;
       const k3 = S(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5)));
       cv.dilate(mask, mask, k3);
@@ -1680,7 +1764,8 @@
   }
 
   /** Marks the user points at. Inside each circle only the pixels that stand out from a median three times wider
-   *  are filled (so the texture around a small mark survives); a mark with no clear outline is filled whole. */
+   *  are filled (so the texture around a small mark survives); a mark with no clear outline is filled whole.
+   *  (OpenCV's 8-bit median counts in 16 bits, so its window is kept under 256 px.) */
   function healSpots(rgb, spots) {
     const S = scope();
     try {
@@ -1697,7 +1782,7 @@
         const rw = x1 - x0, rh = y1 - y0; if (rw < 3 || rh < 3) continue;
         const roi = gray.roi(new cv.Rect(x0, y0, rw, rh)), med = new cv.Mat();
         try {
-          cv.medianBlur(roi, med, clamp(odd(2 * r + 1), 3, Math.max(3, odd(Math.min(rw, rh) - 2))));
+          cv.medianBlur(roi, med, clamp(odd(2 * r + 1), 3, clamp(odd(Math.min(rw, rh) - 2), 3, 255)));
           const g = copyOf(roi); const gd = g.data, md = med.data, kd = mask.data;   // views taken after the allocations
           const inC = [], dev = [];
           for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
@@ -1730,14 +1815,13 @@
    *  channel between the base and the densest 0.5%, which also balances the mask and the colour, and is then printed
    *  through a fixed 1.8 log-exposure range. Everything is a per-channel lookup table, so it costs one pass.
    *  Black-and-white negatives are done on luminance. The film base is read from the unexposed rebate around the
-   *  frame when there is one (and the rebate is cropped off), otherwise from the clearest 0.5% of the frame. */
+   *  frame when there is one (and the rebate is cropped off), otherwise from the clearest 0.5% of the frame.
+   *  Works in place; returns {kind, channels: the base and densest value of each, crop, rebate}, or null for a flat
+   *  picture. */
   function invertNegative(rgb, kind) {
     const S = scope();
     try {
-      const w = rgb.cols, h = rgb.rows;
-      const lin = new Float64Array(256); for (let v = 0; v < 256; v++) { const c = v / 255; lin[v] = c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }
-      const enc = (x) => { const c = x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055; return clamp(Math.round(255 * c), 0, 255); };
-      const bw = kind === 'bw';
+      const w = rgb.cols, h = rgb.rows, bw = kind === 'bw';
       const src = bw ? S(grayOf(rgb)) : rgb;
       const nc = bw ? 1 : 3, d = src.data;
       const reb = findRebate(d, w, h, nc);
@@ -1747,27 +1831,35 @@
       const hist = Array.from({ length: nc }, () => new Float64Array(256)); let n = 0;
       for (let y = cy + my; y < cy + ch - my; y += 2) for (let x = cx + mx; x < cx + cw - mx; x += 2) { const i = (y * w + x) * nc; for (let c = 0; c < nc; c++) hist[c][d[i + c]]++; n++; }
       if (n < 100) return null;
-      const luts = [], out = [];
+      const channels = [];
       for (let c = 0; c < nc; c++) {
         const p995 = histPercentile(hist[c], n, 0.995);
         const base = Math.max(1, reb ? Math.max(reb.base[c], p995) : p995), dense = Math.min(base - 1, histPercentile(hist[c], n, 0.005));
-        const lb = Math.max(1e-4, lin[base]), dHi = -Math.log10(Math.max(1e-4, lin[Math.max(0, dense)]) / lb);
-        if (!(dHi > 0.05)) return null;                                      // flat: nothing to print
-        const L = new Uint8Array(256);
-        for (let v = 0; v < 256; v++) {
-          const D = Math.max(0, -Math.log10(Math.max(1e-4, lin[v]) / lb)), P = clamp(D / dHi, 0, 1);
-          L[v] = enc(10 ** ((P - 1) * 1.8));
-        }
-        luts.push(L); out.push({ base, dense, range: +dHi.toFixed(2) });
+        const range = negativeRange(base, dense);
+        if (!(range > 0.05)) return null;                                    // flat: nothing to print
+        channels.push({ base, dense, range: +range.toFixed(2) });
       }
-      if (bw) {
-        const L = luts[0], g = src.data; for (let i = 0; i < g.length; i++) g[i] = L[g[i]];
-        cv.cvtColor(src, rgb, cv.COLOR_GRAY2RGB);
-      } else {
-        const dd = rgb.data, N = w * h; for (let i = 0; i < N; i++) { const j = 3 * i; dd[j] = luts[0][dd[j]]; dd[j + 1] = luts[1][dd[j + 1]]; dd[j + 2] = luts[2][dd[j + 2]]; }
-      }
-      return { kind, channels: out, crop: reb ? reb.crop : null, rebate: !!reb };
+      const neg = { kind, channels, crop: reb ? reb.crop : null, rebate: !!reb };
+      applyNegative(rgb, neg);
+      return neg;
     } finally { S.free(); }
+  }
+  // linear light of an 8-bit value, floored so its density is finite; and the density range from film base to densest
+  const negLin = (v) => { const c = v / 255; return Math.max(1e-4, c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4); };
+  const negativeRange = (base, dense) => -Math.log10(negLin(Math.max(0, dense)) / negLin(base));
+  /** Prints a negative through the tables given by its measured channels (see invertNegative). In place. */
+  function applyNegative(rgb, { kind, channels }) {
+    const enc = (x) => { const c = x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055; return clamp(Math.round(255 * c), 0, 255); };
+    const luts = channels.map(({ base, dense }) => {
+      const lb = negLin(base), range = negativeRange(base, dense);
+      return Uint8Array.from({ length: 256 }, (_, v) => enc(10 ** ((clamp(Math.max(0, -Math.log10(negLin(v) / lb)) / range, 0, 1) - 1) * 1.8)));
+    });
+    if (kind === 'bw') {
+      const grey = grayOf(rgb), L = luts[0], g = grey.data; for (let i = 0; i < g.length; i++) g[i] = L[g[i]];
+      cv.cvtColor(grey, rgb, cv.COLOR_GRAY2RGB); grey.delete();
+    } else {
+      const d = rgb.data; for (let i = 0; i < d.length; i += 3) { d[i] = luts[0][d[i]]; d[i + 1] = luts[1][d[i + 1]]; d[i + 2] = luts[2][d[i + 2]]; }
+    }
   }
   /** The rebate: from an edge inward, rows (or columns) that are mostly one uniform colour, brighter than the
    *  picture on average, ending abruptly within 12% of the size. */
@@ -1948,7 +2040,7 @@
     // shadows; pale early colour (autochromes) has more of its area off the dominant hue and stays colour.
     const warmLowChroma = tt.c99 < 28 && tt.hue >= 40 && tt.hue <= 115 && tt.hueR >= 0.8 && tt.far6 < 0.2;
     const autoMono = corrMin >= 0.985 || (tt.res90 < 4.6 && tt.res50 <= 2.05) || warmLowChroma;
-    const mono = st.mono === 'neutral' || st.mono === 'keep' || st.mono === 'mono' ? true : st.mono === 'color' ? false : autoMono;
+    const mono = st.mono === 'mono' ? true : st.mono === 'color' ? false : autoMono;
     const pLo = 0.005, pHi = 0.995;
     const vlo = hist.map((hh) => histPercentile(hh, n, pLo)), vhi = hist.map((hh) => histPercentile(hh, n, pHi));
     const info = { mono, corrMin: +corrMin.toFixed(4), tint: tt, vlo, vhi, paper };
@@ -1972,20 +2064,16 @@
       info.evidence = { F: +F.toFixed(3) };
       const lut = new Uint8Array(256);
       for (let v = 0; v < 256; v++) { const D = DENS[v]; lut[v] = lin2s(Math.pow(10, -lerp(D, tone(D), sF))); }
-      // legacy path that kept the tint at reduced strength; disabled (keep is always false)
-      const tint = [1, 1, 1], keep = false;
       const amt = st.mono === 'auto' ? clamp(sC / 0.8, 0, 1) : 1; // share of the stain/tint removed
-      const toneK = st.mono === 'neutral' ? 0 : st.mono === 'keep' ? (st.tone > 0 ? st.tone : 0.7) : st.tone;
-      if (toneK > 0) { info.toneTable = toneTable(tt); info.toneK = toneK; }
+      if (st.tone > 0) { info.toneTable = toneTable(tt); info.toneK = st.tone; }
       const dd = rgb.data, N = rgb.cols * rgb.rows;
       for (let p = 0, i = 0; p < N; p++, i += 3) {
         const Y = lin2s(0.2126 * S2L[dd[i]] + 0.7152 * S2L[dd[i + 1]] + 0.0722 * S2L[dd[i + 2]]);
         const yv = lut[Y];
-        if (keep) { for (let c = 0; c < 3; c++) dd[i + c] = Math.min(255, Math.round(yv * tint[c])); }
-        else { for (let c = 0; c < 3; c++) dd[i + c] = Math.round(lerp(lut[dd[i + c]], yv, amt)); }
+        for (let c = 0; c < 3; c++) dd[i + c] = Math.round(lerp(lut[dd[i + c]], yv, amt));
       }
       info.tone = { Dlo: +Dlo.toFixed(3), Dhi: +Dhi.toFixed(3) };
-      info.neutral = !keep && amt >= 0.999;
+      info.neutral = amt >= 0.999;
       return info;
     }
 
@@ -1997,22 +2085,12 @@
     const lift = DOUT_HI - Math.max(...Dhi);                   // blacks lifted in every channel
     const F = Math.max(E, smooth(0.1, 0.6, lift));
     const DhiT = Math.max(...DhiU);
-    // Highlight anchor per channel. 'prop': fading scales dye density toward the paper base (Beer-Lambert), so every
-    // channel is anchored at a common base and scaled by its shadow ratio. 'anchor': brightest pixels forced neutral
-    // (Simplest Color Balance). A white border, when present, is the true paper base.
-    const model = st.hlModel || 'prop';
+    // Highlight anchor per channel: fading scales dye density toward the paper base (Beer-Lambert), so every channel is
+    // anchored at a common base and scaled by its shadow ratio. A white border, when present, is the true paper base.
     const base = paper ? paper.map((v) => DENS[v]) : null;
     const commonBase = Math.min(DOUT_LO + 0.02, ...Dlo);
     const maps = [0, 1, 2].map((c) => {
-      const hi = DhiU[c];
-      let lo, tgtLo;
-      if (base) { lo = base[c]; tgtLo = Math.min(...base); }
-      else {
-        const loA = Dlo[c], tA = loA - Math.min(loA - Math.min(...Dlo), 0.02 + 0.33 * E);
-        const loP = commonBase, tP = commonBase;
-        const w = model === 'prop' ? 1 : model === 'anchor' ? 0 : 0.5;
-        lo = lerp(loA, loP, w); tgtLo = lerp(tA, tP, w);
-      }
+      const hi = DhiU[c], lo = base ? base[c] : commonBase, tgtLo = base ? Math.min(...base) : commonBase;
       const span = Math.max(0.05, hi - lo);
       const a = (DhiT - tgtLo) / span, b = tgtLo - a * lo;
       return { a: clamp(a, 0.5, 3.2), b };
@@ -2093,11 +2171,13 @@
         const meanC = cs / Math.ceil(N / 5);
         const boost = st.vibrance * clamp((20 - meanC) / 20, 0, 0.6);
         if (boost > 0.01) {
-          for (let i = 0; i < N; i++) {
-            const a = ad[i] - 128, b = bd[i] - 128, c = Math.hypot(a, b);
-            const k = 1 + boost * clamp(1 - c / 60, 0, 1);
-            ad[i] = clamp(Math.round(128 + a * k), 0, 255); bd[i] = clamp(Math.round(128 + b * k), 0, 255);
+          // one table entry per (a, b) pair: 65536 roots instead of one per pixel
+          const ta = new Uint8Array(65536), tb = new Uint8Array(65536);
+          for (let j = 0; j < 65536; j++) {
+            const a = (j >> 8) - 128, b = (j & 255) - 128, k = 1 + boost * clamp(1 - Math.hypot(a, b) / 60, 0, 1);
+            ta[j] = clamp(Math.round(128 + a * k), 0, 255); tb[j] = clamp(Math.round(128 + b * k), 0, 255);
           }
+          for (let i = 0; i < N; i++) { const j = (ad[i] << 8) | bd[i]; ad[i] = ta[j]; bd[i] = tb[j]; }
         }
         cres.vibrance = { meanC: +meanC.toFixed(1), boost: +boost.toFixed(3) };
       }
@@ -2117,7 +2197,8 @@
       // toning: the print's own tone put back as a function of final lightness
       if (cres.mono && cres.neutral && cres.toneTable && cres.toneK > 0) {
         const T = cres.toneTable, k = cres.toneK, ld = L.data, ad = A.data, bd = B.data;
-        for (let i = 0; i < N; i++) { const l = ld[i]; ad[i] = clamp(Math.round(128 + k * T.a[l]), 0, 255); bd[i] = clamp(Math.round(128 + k * T.b[l]), 0, 255); }
+        const ta = Uint8Array.from(T.a, (v) => clamp(Math.round(128 + k * v), 0, 255)), tb = Uint8Array.from(T.b, (v) => clamp(Math.round(128 + k * v), 0, 255));
+        for (let i = 0; i < N; i++) { const l = ld[i]; ad[i] = ta[l]; bd[i] = tb[l]; }
         cres.toned = { strength: k, hue: T.hue, peak: +T.peak.toFixed(1) };
       }
       const mv = S(new cv.MatVector()); mv.push_back(L); mv.push_back(A); mv.push_back(B);
@@ -2187,7 +2268,7 @@
       }
       if (warped.length < 2) return { image: toImageData(R), used: 1, ref, notes: notes.concat('Need at least two aligned shots.') };
       // photometric normalisation to the reference
-      const rd = R.data, N = W * H;
+      const N = W * H, rd = R.data;
       const gains = warped.map((m, k) => {
         if (m === R) return [1, 1, 1];
         const d = m.data, v = valid[k].data, rat = [[], [], []];
@@ -2204,27 +2285,27 @@
       for (let k = 0; k < K; k++) {
         const g = S(new cv.Mat(H, W, cv.CV_8UC1)), gd = g.data, d = warped[k].data, gn = gains[k];
         for (let p = 0, i = 0; p < N; p++, i += 3) gd[p] = Math.min(255, 0.299 * d[i] * gn[0] + 0.587 * d[i + 1] * gn[1] + 0.114 * d[i + 2] * gn[2]);
-        cv.GaussianBlur(g, g, new cv.Size(0, 0), 2.0); Y.push(g.data);
-        const dt = S(new cv.Mat()); cv.distanceTransform(valid[k], dt, cv.DIST_L2, 3); E.push(dt.data32F);
+        cv.GaussianBlur(g, g, new cv.Size(0, 0), 2.0); Y.push(g);
+        const dt = S(new cv.Mat()); cv.distanceTransform(valid[k], dt, cv.DIST_L2, 3); E.push(dt);
       }
       // weight per shot: exp(-(Y - Ymin - m) / tau) where its blurred luminance Y is above the darkest shot's, times a
       // ramp near the shot's edge so seams fade in
-      const out = S(new cv.Mat(H, W, cv.CV_8UC3)), od = out.data;
+      const out = S(new cv.Mat(H, W, cv.CV_8UC3)), od = out.data, ref8 = R.data;
+      const Yd = Y.map((y) => y.data), Ed = E.map((e) => e.data32F), Wd = warped.map((x) => x.data);   // after the last allocation
       const m = 4, tau = 4;
-      const wk = new Float32Array(K);
       for (let p = 0, i = 0; p < N; p++, i += 3) {
         let ymin = 1e9;
-        for (let k = 0; k < K; k++) if (E[k][p] > 0 && Y[k][p] < ymin) ymin = Y[k][p];
+        for (let k = 0; k < K; k++) if (Ed[k][p] > 0 && Yd[k][p] < ymin) ymin = Yd[k][p];
         let sw = 0, r = 0, g = 0, b = 0;
         for (let k = 0; k < K; k++) {
-          if (!(E[k][p] > 0)) { wk[k] = 0; continue; }
-          const ex = Math.max(0, Y[k][p] - ymin - m);
-          const wv = Math.exp(-ex / tau) * Math.min(1, E[k][p] / ramp + 0.02);
-          const d = warped[k].data, gn = gains[k];
+          if (!(Ed[k][p] > 0)) continue;
+          const ex = Math.max(0, Yd[k][p] - ymin - m);
+          const wv = Math.exp(-ex / tau) * Math.min(1, Ed[k][p] / ramp + 0.02);
+          const d = Wd[k], gn = gains[k];
           r += wv * d[i] * gn[0]; g += wv * d[i + 1] * gn[1]; b += wv * d[i + 2] * gn[2]; sw += wv;
         }
         if (sw > 0) { od[i] = Math.min(255, r / sw); od[i + 1] = Math.min(255, g / sw); od[i + 2] = Math.min(255, b / sw); }
-        else { od[i] = rd[i]; od[i + 1] = rd[i + 1]; od[i + 2] = rd[i + 2]; }
+        else { od[i] = ref8[i]; od[i + 1] = ref8[i + 1]; od[i + 2] = ref8[i + 2]; }
       }
       return { image: toImageData(out), used: K, ref, notes };
     } finally { S.free(); }

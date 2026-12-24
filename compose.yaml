@@ -1,0 +1,26 @@
+# Fixer with a photo folder:  docker compose up -d,  then open http://localhost:8080/
+#
+# Put scans in ./photos; results are saved in ./photos/fixed. For Fixer without storage, remove the two lines marked
+# "storage". Options for the page are in fixer.config.json; restart the container after changing them.
+services:
+  fixer:
+    build: .
+    image: fixer
+    # This computer only. Fixer has no accounts: before opening it to others, put a signing-in proxy in front of it.
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      FIXER_STORAGE: /photos                 # storage
+      # FIXER_HOST: photos.example.com       # the name people use, when it is not localhost or an IP address
+      # FIXER_MAX_MB: 200                    # largest file that can be saved
+    volumes:
+      - ./photos:/photos                     # storage
+      - ./fixer.config.json:/app/fixer.config.json:ro
+    # The owner of ./photos. If your user is not number 1000 (see `id -u`), set PUID and PGID, for example in .env.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    # Nothing here needs more than this.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 100
+    restart: unless-stopped

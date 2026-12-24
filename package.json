@@ -1,19 +1,19 @@
 {
   "name": "fixer-photo-cleanup",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Fixer: automatic old-photo cleanup that runs entirely in the browser. Finds the print in a phone photo or scan, squares it up, and removes dust, scratches, fading and colour casts.",
   "homepage": "https://tools.truv.is/fixer/",
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:debug": "node scripts/build.mjs --debug",
-    "serve": "node scripts/serve.mjs docs 8080",
+    "serve": "node server.mjs",
     "package": "node scripts/build.mjs && node scripts/package.mjs",
-    "test": "node tests/run_corpus.js --neutral",
+    "test": "node --test tests/edge_cases.test.js tests/server.test.mjs && node tests/run_corpus.js --neutral",
     "check:opencv": "node tests/check_opencv.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18.17"
   },
   "devDependencies": {
     "@fontsource-variable/hanken-grotesk": "5.3.0",

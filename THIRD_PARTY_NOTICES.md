@@ -1,13 +1,13 @@
 # Third-party notices
 
-The built app (`docs/index.html`) contains the software and fonts below. `scripts/build.mjs` inlines them from the
+The built app (`docs/index.html` and `dist/fixer.html`) contains the software and fonts below. `scripts/build.mjs` inlines them from the
 npm packages pinned in `package.json` / `package-lock.json`. Their licence texts are in [`licenses/`](licenses/).
 
 | Component | Version | Licence | Used for | Licence text |
 | --- | --- | --- | --- | --- |
 | [OpenCV.js](https://opencv.org/), packaged as [@techstark/opencv-js](https://github.com/TechStark/opencv-js) | 4.12.0-release.1 | Apache-2.0 | All image processing (in the engine workers) | [licenses/opencv-js-Apache-2.0.txt](licenses/opencv-js-Apache-2.0.txt) |
 | [UTIF.js](https://github.com/photopea/UTIF.js) | 3.1.0 | MIT | Reading TIFF files | [licenses/utif-MIT.txt](licenses/utif-MIT.txt) |
-| [pako](https://github.com/nodeca/pako) (inflate build) | 1.0.11 | MIT and Zlib | Decompressing TIFF data for UTIF.js | [licenses/pako-MIT.txt](licenses/pako-MIT.txt), [licenses/pako-Zlib.txt](licenses/pako-Zlib.txt) |
+| [pako](https://github.com/nodeca/pako) (inflate build) | 1.0.11 | MIT and Zlib | Decompressing TIFF data for UTIF.js (and, at build time, compressing the engine) | [licenses/pako-MIT.txt](licenses/pako-MIT.txt), [licenses/pako-Zlib.txt](licenses/pako-Zlib.txt) |
 | [Hanken Grotesk](https://github.com/marcologous/hanken-grotesk), variable, Latin subset, via [@fontsource-variable/hanken-grotesk](https://fontsource.org/fonts/hanken-grotesk) | 5.3.0 | SIL Open Font License 1.1 | Interface text | [licenses/hanken-grotesk-OFL-1.1.txt](licenses/hanken-grotesk-OFL-1.1.txt) |
 | [Caveat](https://github.com/googlefonts/caveat) 500, Latin subset, via [@fontsource/caveat](https://fontsource.org/fonts/caveat) | 5.3.0 | SIL Open Font License 1.1 | Handwritten captions | [licenses/caveat-OFL-1.1.txt](licenses/caveat-OFL-1.1.txt) |
 
