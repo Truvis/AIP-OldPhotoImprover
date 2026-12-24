@@ -118,6 +118,21 @@ test('refuses what is not a picture, too large, or cut off, and leaves nothing b
   assert.deepStrictEqual(fixed(), had);
 });
 
+test('an upload under way is not a result, places are limited, and nothing is left when the server is killed', async () => {
+  const place = mkdtempSync(join(tmpdir(), 'fixer-')), s = await start({ FIXER_STORAGE: place }), files = () => readdirSync(join(place, 'fixed'));
+  const slow = Array.from({ length: 12 }, (_, k) => { const c = connect(s.port, '127.0.0.1', () => c.write(Buffer.concat([Buffer.from(`PUT /api/fixed/s${k}.jpg HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\n`), JPEG]))); c.on('error', () => {}); return c; });
+  await new Promise((r) => setTimeout(r, 700));
+  assert.strictEqual(files().length, 8); assert.ok(files().every((n) => /^\..+\.part$/.test(n)), files().join());
+  assert.deepStrictEqual((await (await fetch(`${s.url}api/photos`)).json()).fixed, []);
+  const busy = await fetch(`${s.url}api/fixed/x.jpg`, { method: 'PUT', body: JPEG });
+  assert.strictEqual(busy.status, 503); assert.match(await busy.text(), /busy/);
+  const gone = new Promise((r) => s.child.on('exit', r)); s.child.kill('SIGKILL'); await gone; slow.forEach((c) => c.destroy());
+  assert.strictEqual(files().length, 8);
+  await start({ FIXER_STORAGE: place });
+  assert.deepStrictEqual(files(), []);
+  rmSync(place, { recursive: true });
+});
+
 test('only this server\'s own page may use the folder', async () => {
   for (const h of ['localhost', '127.0.0.1:8080', '192.168.1.20', '[::1]:8080', 'photos.example.com', 'PHOTOS.example.com:443']) assert.match(await get(store.port, '/api/photos', h), /^HTTP\/1.1 200/, h);
   for (const h of ['evil.example', 'localhost.evil.example', '127.0.0.1.evil.example']) assert.match(await get(store.port, '/api/photos', h), /^HTTP\/1.1 403[^]*FIXER_HOST/, h);

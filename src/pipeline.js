@@ -37,7 +37,7 @@
   // The OpenCV.js module, bound once by init(); every function below uses it.
   let cv = null;
   // Pipeline version, reported by the worker in its ready message.
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
 
   /* Default settings for render(). Strengths run 0..1 unless noted. app.js keeps its own copy (DEF) for the
    * controls, so keep the two in step. Settings not listed here:
@@ -149,8 +149,9 @@
     return hist.length - 1;
   }
 
-  /** Median of a list of numbers (sorted copy; 0 for an empty list). */
-  function median(arr) { if (!arr.length) return 0; const a = Float64Array.from(arr).sort(); const m = a.length >> 1; return a.length % 2 ? a[m] : 0.5 * (a[m - 1] + a[m]); }
+  /** Median of a list of numbers (sorted copy; 0 for an empty list). sort() stands alone because on typed arrays it
+   *  returns nothing in Safari before 15.4. */
+  function median(arr) { if (!arr.length) return 0; const a = Float64Array.from(arr); a.sort(); const m = a.length >> 1; return a.length % 2 ? a[m] : 0.5 * (a[m - 1] + a[m]); }
 
   // ------------------------------------------------------------------ geometry helpers
   /** Puts four corners in the order used everywhere here: top-left, top-right, bottom-right, bottom-left
@@ -1791,7 +1792,7 @@
           }
           g.delete();
           if (!inC.length) continue;
-          const sorted = Float32Array.from(dev).sort(), p95 = sorted[Math.floor(0.95 * (sorted.length - 1))];
+          const sorted = Float32Array.from(dev); sorted.sort(); const p95 = sorted[Math.floor(0.95 * (sorted.length - 1))];
           const thr = Math.max(10, 0.35 * p95);
           let hit = 0; for (let k = 0; k < inC.length; k++) if (dev[k] > thr) hit++;
           const whole = hit < 0.04 * inC.length;

@@ -37,6 +37,14 @@ rgb.convert('L').save(os.path.join(TIFF, 'scan_gray_lzw.tif'), compression='tiff
 bgr16 = cv2.imread(SRC, cv2.IMREAD_COLOR).astype(np.uint16) * 257
 cv2.imwrite(os.path.join(TIFF, 'scan_16bit.tif'), bgr16)
 
+# tiny samples of the packings the TIFF fuzz (tests/tiff.test.js) cannot make itself; it damages copies of these
+FUZZ = os.path.join(C, 'edge', 'fuzz')
+os.makedirs(FUZZ, exist_ok=True)
+small = rgb.crop((100, 100, 292, 228))
+for name, im, comp in [('plain', small, 'raw'), ('lzw', small, 'tiff_lzw'), ('jpeg', small, 'jpeg'), ('grey', small.convert('L'), 'tiff_lzw'), ('palette', small.convert('P'), 'tiff_lzw'),
+                       ('fax4', small.convert('1'), 'group4'), ('fax3', small.convert('1'), 'group3')]:
+    im.save(os.path.join(FUZZ, f'{name}.tif'), compression=comp)
+
 with open(os.path.join(BAD, 'broken.jpg'), 'wb') as f:
     f.write(b'not a picture at all')
 with open(os.path.join(BAD, 'phone.heic'), 'wb') as f:
@@ -44,7 +52,13 @@ with open(os.path.join(BAD, 'phone.heic'), 'wb') as f:
     f.write((b'\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic').ljust(96, b'\x00'))
 with open(os.path.join(BAD, 'scan.pdf'), 'wb') as f:
     f.write(b'%PDF-1.4\n%fake\n')
+# a phone photo stored lying down, with the tag that says how to turn it upright (tests/browsers)
+lying = Image.open(os.path.join(C, 'FF01_cat_70s_fade.png')).convert('RGB').resize((1000, 665)).rotate(90, expand=True)
+turn = Image.Exif()
+turn[0x0112] = 6
+lying.save(os.path.join(C, 'edge', 'turned.jpg'), quality=90, exif=turn)
+
 ok, jpg = cv2.imencode('.jpg', cv2.imread(SRC, cv2.IMREAD_COLOR), [cv2.IMWRITE_JPEG_QUALITY, 92])
 with open(os.path.join(BAD, 'truncated.jpg'), 'wb') as f:
     f.write(jpg.tobytes()[:60000])
-print(f'wrote {len(os.listdir(TIFF))} TIFF files to {TIFF} and {len(os.listdir(BAD))} problem files to {BAD}')
+print(f'wrote {len(os.listdir(TIFF))} TIFF files to {TIFF}, {len(os.listdir(FUZZ))} to {FUZZ} and {len(os.listdir(BAD))} problem files to {BAD}')

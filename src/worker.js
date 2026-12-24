@@ -48,11 +48,16 @@ const FATAL = /abort|out of memory|insufficient memory|failed to allocate|\bOOM\
 let dead = false;
 /** Image object for the pipeline from a transferred {width, height, buffer}. */
 function asImage(img) { return { width: img.width, height: img.height, data: new Uint8ClampedArray(img.buffer) }; }
+// Whether this worker can make JPEG files. Safari before 16.4 has no OffscreenCanvas, and some WebKit builds have one that
+// makes a PNG whatever it is asked for.
+const canEncode = (async () => {
+  try { const c = new OffscreenCanvas(8, 8); c.getContext('2d').fillRect(0, 0, 8, 8); return (await c.convertToBlob({ type: 'image/jpeg' })).type === 'image/jpeg'; } catch (e) { return false; }
+})();
 /** Encodes a picture {width, height, data} once per size in sizes (long side in pixels, 0 = full size), in the given
- *  type and quality. Returns Blobs; without OffscreenCanvas (Safari before 16.4) it returns the pixels at full size
- *  ({width, height, buffer}), and the page encodes them. */
+ *  type and quality. Returns Blobs; when this worker cannot encode, it returns the pixels at full size ({width, height,
+ *  buffer}), and the page encodes them. */
 async function encode(image, sizes, type, quality, transfers) {
-  if (typeof OffscreenCanvas === 'undefined') { transfers.push(image.data.buffer); return [{ width: image.width, height: image.height, buffer: image.data.buffer }]; }
+  if (!await canEncode) { transfers.push(image.data.buffer); return [{ width: image.width, height: image.height, buffer: image.data.buffer }]; }
   const full = new OffscreenCanvas(image.width, image.height);
   full.getContext('2d').putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
   const out = [];
@@ -85,7 +90,7 @@ async function renderOne(s, region, settings, opts) {
     try { [before] = await encode(s.before(region, info, settings, opts.preview), [opts.preview], '', 0, transfers); }
     catch (e) { /* compare view will show only the result */ }
   }
-  return { msg: { blob, preview, thumb, before, w, h, info, quad: region.quad, kind: region.kind, source: region.source, conf: region.conf || 0, partial: !!region.partial,
+  return { msg: { blob, preview, thumb, before, w, h, info, format: opts.format, quad: region.quad, kind: region.kind, source: region.source, conf: region.conf || 0, partial: !!region.partial,
     imageArea: !!region.imageArea, outer: region.outer || null, tilt: region.tilt || 0 }, transfers };
 }
 

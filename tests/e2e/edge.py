@@ -5,12 +5,14 @@ Each scenario runs in a fresh page. They cover: the sample making way for real p
 being cleaned, or while Download all is preparing it; changing the photo type twice in a row; prints staying in album
 order; transparent, tiny and odd files; file names that differ only by case; damaged saved preferences; an engine that
 crashes on every render, during a download or at the start; the Rotate button; dropping a folder; an older Safari; swiping
-on a phone; and the warning before unsaved results are lost.
+on a phone; hostile files; what the finished file gives away; an engine left idle; combining twice; the keyboard; a
+browser that cannot run the app; and the warning before unsaved results are lost.
 
 Usage: python3 tests/e2e/edge.py [SCENARIO ...]
 Needs: npm run build:debug; python3 tests/make_corpus.py
 """
 import asyncio
+import struct
 import sys
 import tempfile
 import zipfile
@@ -177,9 +179,9 @@ async def folder(page, c, logs, out):
 
 
 async def old_safari(page, c, logs, out):
-    c.ok(await page.evaluate("typeof DecompressionStream + typeof OffscreenCanvas") == 'undefinedundefined', 'runs without the features Safari lacks before 16.4')
+    c.ok(await page.evaluate("typeof createImageBitmap + typeof OffscreenCanvas") == 'undefinedundefined', 'runs without what Safari 14 lacks')
     await add(page, C); await idle(page)
-    w, h = await selected(page, 'createImageBitmap(p.blob).then((b) => [b.width, b.height])')
+    w, h = await selected(page, '(async () => { const i = new Image(); i.src = URL.createObjectURL(p.blob); await i.decode(); return [i.naturalWidth, i.naturalHeight]; })()')
     c.ok([w, h] == [1400, 931] and await selected(page, "p.blob.type === 'image/jpeg' && !!p.before && !!p.thumb"), 'and cleans a photo all the same', f'{w}x{h}')
     await page.evaluate("""() => { const f = document.querySelector('#fmt'); f.value = 'png'; f.dispatchEvent(new Event('change')); document.querySelector('#s-contrast').dispatchEvent(new Event('input')); }"""); await idle(page)
     c.ok(await selected(page, 'p.blob.type') == 'image/png', 'and saves PNG')
@@ -212,6 +214,73 @@ async def swipe(page, c, logs, out):
     c.ok(split > 0.6 and moved == 0, 'and moves the divider sideways', f'{split:.2f}')
 
 
+async def hostile(page, c, logs, out):
+    # a 4 KB TIFF whose page follows itself, one that claims 3600 megapixels, and one whose name is markup
+    def tiff(w, h, following):
+        tags = [(256, 4, 1, w), (257, 4, 1, h), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 1), (273, 4, 1, 122), (277, 3, 1, 1), (278, 4, 1, h), (279, 4, 1, 4096)]
+        return b'II*\0' + struct.pack('<IH', 8, 9) + b''.join(struct.pack('<HHII', *t) for t in tags) + struct.pack('<I', following) + bytes(range(256)) * 16
+    markup = '<img src=x onerror=window.pwned=1>.tif'
+    files = [{'name': 'loop.tif', 'mimeType': 'image/tiff', 'buffer': tiff(64, 64, 8)}, {'name': 'huge.tif', 'mimeType': 'image/tiff', 'buffer': tiff(60000, 60000, 0)}, {'name': markup, 'mimeType': 'image/tiff', 'buffer': tiff(64, 64, 0)}]
+    await page.set_input_files('#file', files)
+    await idle(page, 30)
+    got = await page.evaluate("window.__fx.srcs.map((s) => [s.status, s.error || ''])")
+    c.ok(got[0][0] == 'done', 'a TIFF whose pages go in circles opens', got[0][1])
+    c.ok(got[1][0] == 'error' and 'too large' in got[1][1], 'a small TIFF that claims an enormous picture is refused', got[1][1])
+    c.ok(await page.evaluate("window.pwned === undefined && !document.querySelector('#strip img[src=x]')"), 'a file name with markup in it stays text')
+
+
+async def metadata(page, c, logs, out):
+    from PIL import Image
+    im, exif = Image.open(corpus(C)).convert('RGB'), Image.Exif()
+    exif[0x010F] = 'SecretCamera'
+    exif.get_ifd(0x8825).update({1: 'N', 2: (48.0, 51.0, 29.0), 3: 'E', 4: (2.0, 17.0, 40.0)})
+    im.save(out / 'gps.jpg', exif=exif)
+    await page.set_input_files('#file', [str(out / 'gps.jpg')]); await idle(page)
+    raw = await selected(page, "p.blob.arrayBuffer().then((b) => new TextDecoder('latin1').decode(b))")
+    c.ok('SecretCamera' in (out / 'gps.jpg').read_bytes().decode('latin1') and 'SecretCamera' not in raw and 'Exif' not in raw, "the finished file does not carry the original's place or camera")
+
+
+async def quiet(page, c, logs, out):
+    # nobody touched the page for an hour; then a photo is added
+    await page.evaluate("window.__engines[0].lastBeat = Date.now() - 3600000")
+    await add(page, C)
+    await page.wait_for_function("window.__engines[0].job")
+    c.ok(await page.evaluate("Date.now() - window.__engines[0].lastBeat < 60000"), 'an engine that rested for an hour is not taken for a hung one')
+
+
+async def combine_twice(page, c, logs, out):
+    await add(page, 'GL01_astro_glare.png', 'GL02_astro_glare.png'); await idle(page)
+    tick = "(n) => [...document.querySelectorAll('#strip input[type=checkbox]')].slice(0, n).forEach((b) => { b.checked = true; b.dispatchEvent(new Event('change')); })"
+    await page.evaluate(tick, 2); await page.click('#mergeBtn')
+    c.ok(await page.evaluate("document.querySelectorAll('#strip input[type=checkbox]').length") == 2, 'a combined photo cannot be combined again before it is made')
+    await idle(page)
+    await page.evaluate(tick, 3); await page.click('#mergeBtn'); await idle(page)
+    c.ok(await page.evaluate("window.__fx.srcs.map((s) => s.status)") == ['done'] * 4, 'and can be afterwards', await page.evaluate("window.__fx.srcs.map((s) => s.error || '').join(' ')"))
+
+
+async def keyboard(page, c, logs, out):
+    await add(page, A, C); await idle(page)
+    await page.bring_to_front()             # other scenarios open windows meanwhile, and keys belong to the front one
+    await page.focus('#strip li:nth-child(2) .thumb'); await page.keyboard.press('Enter'); await idle(page)
+    on = "document.activeElement.getAttribute('aria-label')"
+    c.ok(await page.evaluate(on) == f'Show {C}', 'choosing a photo with the keyboard keeps the focus on it', str(await page.evaluate(on)))
+    await page.bring_to_front(); await page.keyboard.press('ArrowLeft'); await idle(page)
+    c.ok(await page.evaluate(on) == f'Show {A}', 'and the arrow keys move it', str(await page.evaluate(on)))
+
+
+async def old_browser(page, c, logs, out):
+    # WebAssembly missing, then a browser that trips over the app's code
+    for init, words in (('delete window.WebAssembly', ['cannot run Fixer', 'WebAssembly', 'Lockdown']), ('window.ResizeObserver = function () { throw new Error("odd browser"); }', ['could not start', 'Firefox 77'])):
+        ctx = await page.context.browser.new_context()
+        await ctx.add_init_script(init)
+        p2 = await ctx.new_page()
+        await p2.goto(page.url)
+        await p2.wait_for_timeout(500)
+        text = await p2.text_content('#empty')
+        c.ok(all(w in text for w in words), f'a browser that cannot run it is told why ({words[-1]})', ' '.join(text.split())[:170])
+        await ctx.close()
+
+
 async def unsaved(page, c, logs, out):
     warned = "(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; })()"
     c.ok(not await page.evaluate(warned), 'leaving with only the sample does not warn')
@@ -223,9 +292,10 @@ async def unsaved(page, c, logs, out):
     c.ok(not await page.evaluate(warned), 'and not once they are saved')
 
 
-ALL = [sample, remove_working, remove_download, reanalyse, order, odd_files, prefs, crash_loop, save_at_once, no_engine, rotate, folder, old_safari, swipe, unsaved]
+ALL = [sample, remove_working, remove_download, reanalyse, order, odd_files, prefs, crash_loop, save_at_once, no_engine, rotate, folder, old_safari, swipe,
+       hostile, metadata, quiet, combine_twice, keyboard, old_browser, unsaved]
 # old_safari: the page and its engines lose these features before any script runs
-WITHOUT = """for (const k of ['DecompressionStream', 'OffscreenCanvas', 'structuredClone']) delete window[k];
+WITHOUT = """for (const k of ['DecompressionStream', 'OffscreenCanvas', 'structuredClone', 'createImageBitmap']) delete window[k];
   const B = Blob; window.Blob = function (parts, o) { return new B(o && o.type === 'text/javascript' ? ['self.OffscreenCanvas = self.structuredClone = undefined;', ...parts] : parts, o); };
   window.Blob.prototype = B.prototype;"""
 
