@@ -405,11 +405,12 @@ server, and says so at the top.
 
 ## Security
 
-What could go wrong, and what stops it. Each line has a test that failed before it was fixed, or that attacks it.
+What could go wrong, and what stops it. The tests attack all of it except the 1 GB disk reserve, the 300 megapixel limit
+for formats the browser unpacks itself, and the build.
 
 | Where from | Threat | What stops it |
 | --- | --- | --- |
-| A picture from a stranger | A TIFF made to hang the page or fill its memory | [`src/tiff.js`](src/tiff.js) reads the file's structure itself, checks every offset and size against the file, and runs in a worker that is stopped after a time limit. 4,000 randomly damaged files are tried on every test run, and more with `FUZZ=20000` |
+| A picture from a stranger | A TIFF made to hang the page or fill its memory | [`src/tiff.js`](src/tiff.js) reads the file's structure itself, checks every offset and size against the file, and runs in a worker that is stopped after a time limit. 2,000 randomly damaged files are tried on every test run, and more with `FUZZ=20000` |
 | | A small file that unpacks to an enormous picture | Refused above 300 megapixels, before the pixels are unpacked |
 | | Markup in a file name | Names are only ever shown as text |
 | The page itself | Code or a dependency that sends photos away | The [content security policy](#privacy): no connections, no foreign scripts |
