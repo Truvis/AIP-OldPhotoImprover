@@ -8,13 +8,12 @@
  *   drop    {id}                                             forget a photo
  * Messages to the page: ready, fatal, progress, merged, result, rendered, need-source (this engine no longer holds
  * the photo, so the page sends it again), error, and crashed (this engine must be replaced).
- * Images arrive as {width, height, buffer}; buffers are transferred, not copied. */
+ * Images arrive as {width, height, buffer}; buffers are transferred, not copied. Finished pictures leave as encoded
+ * files (Blobs), which the browser can keep out of memory, unlike bitmaps. */
 'use strict';
 // the FixerPipeline API, once OpenCV.js is ready
 let FP = null;
 const sessions = new Map(); // sourceId -> Session (small LRU: full-res sources are large)
-// every correction off: used to render the plain "before" picture for the compare view
-const OFF = { color: 0, fade: 0, contrast: 0, vibrance: 0, dust: 0, scratches: 0, descreen: 0, glare: 0, denoise: 0, sharpen: 0, flatten: 0, trimBorder: false };
 
 // OpenCV.js may arrive initialised (cv.Mat exists), as a thenable (Emscripten MODULARIZE builds) or still loading
 // (onRuntimeInitialized). The thenable's then() is deleted after use so awaiting the module cannot loop forever.
@@ -42,49 +41,51 @@ function errText(err) {
   if (typeof err === 'number' && self.cv && self.cv.exceptionFromPtr) { try { return 'OpenCV: ' + self.cv.exceptionFromPtr(err).msg; } catch (e) { /* fall through */ } }
   return String((err && err.message) || err);
 }
-// errors after which the WebAssembly instance is unusable (memory exhausted or aborted)
-const FATAL = /abort|out of memory|\bOOM\b|memory access out of bounds|cannot enlarge memory|unreachable|RuntimeError/i;
+// errors after which the WebAssembly instance is unusable (memory exhausted or aborted); any other OpenCV exception
+// only fails the photo it happened on
+const FATAL = /abort|out of memory|insufficient memory|failed to allocate|\bOOM\b|memory access out of bounds|cannot enlarge memory|unreachable|RuntimeError/i;
 // set after a fatal error: every later message is answered with 'crashed' so the page replaces this engine
 let dead = false;
 /** Image object for the pipeline from a transferred {width, height, buffer}. */
 function asImage(img) { return { width: img.width, height: img.height, data: new Uint8ClampedArray(img.buffer) }; }
-/** createImageBitmap options that fit w x h inside max pixels, resized at high quality. */
-function fitSize(w, h, max) { const s = Math.min(1, max / Math.max(w, h)); return { resizeWidth: Math.max(1, Math.round(w * s)), resizeHeight: Math.max(1, Math.round(h * s)), resizeQuality: 'high' }; }
-
-/** Packs a finished picture for the page and adds its transferable objects to transfers. Returns
- *  {blob, raw, preview, w, h}: blob is the encoded JPEG or PNG where OffscreenCanvas exists; otherwise raw carries the
- *  pixels and the page encodes them. */
-async function pack(image, opts, transfers) {
-  // full-resolution file (encoded here when OffscreenCanvas exists) + a screen-sized preview bitmap
-  const id = new ImageData(image.data, image.width, image.height);
-  let blob = null, raw = null;
-  if (typeof OffscreenCanvas !== 'undefined') {
-    const c = new OffscreenCanvas(image.width, image.height);
-    c.getContext('2d').putImageData(id, 0, 0);
-    blob = await c.convertToBlob(opts.format === 'png' ? { type: 'image/png' } : { type: 'image/jpeg', quality: opts.quality || 0.92 });
-  } else { raw = { width: image.width, height: image.height, buffer: image.data.buffer }; transfers.push(image.data.buffer); }
-  let preview = null;
-  try { preview = await createImageBitmap(id, fitSize(image.width, image.height, opts.preview || 1600)); }
-  catch (e) { try { preview = await createImageBitmap(id); } catch (e2) { preview = null; } }
-  if (preview) transfers.push(preview);
-  return { blob, raw, preview, w: image.width, h: image.height };
+/** Encodes a picture {width, height, data} once per size in sizes (long side in pixels, 0 = full size), in the given
+ *  type and quality. Returns Blobs; without OffscreenCanvas (Safari before 16.4) it returns the pixels at full size
+ *  ({width, height, buffer}), and the page encodes them. */
+async function encode(image, sizes, type, quality, transfers) {
+  if (typeof OffscreenCanvas === 'undefined') { transfers.push(image.data.buffer); return [{ width: image.width, height: image.height, buffer: image.data.buffer }]; }
+  const full = new OffscreenCanvas(image.width, image.height);
+  full.getContext('2d').putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+  const out = [];
+  let from = full;                                   // each size is made from the one before it, largest first
+  for (const max of sizes) {
+    const s = max ? Math.min(1, max / Math.max(image.width, image.height)) : 1;
+    let c = from;
+    if (s < 1) {
+      c = new OffscreenCanvas(Math.max(1, Math.round(image.width * s)), Math.max(1, Math.round(image.height * s)));
+      const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(from, 0, 0, c.width, c.height);
+    }
+    out.push(await c.convertToBlob(max ? { type: 'image/jpeg', quality: 0.92 } : { type, quality }));
+    if (from !== c) from.width = 0;                  // hands the canvas memory back now, not at some later clean-up
+    from = c;
+  }
+  from.width = 0;
+  return out;
 }
 
-/** Renders one region and the matching "before" picture. Returns {msg, transfers}: the region part of a 'result' or
+/** Renders one region: the finished file, a screen-sized copy and a thumbnail, and (unless opts.before is false, when
+ *  the page still has it) the matching "before" picture. Returns {msg, transfers}: the region part of a 'result' or
  *  'rendered' message. */
 async function renderOne(s, region, settings, opts) {
   const transfers = [];
   const { image, info } = s.render(region, settings);
-  const out = await pack(image, opts, transfers);
+  const { width: w, height: h } = image;
+  const [blob, preview, thumb] = await encode(image, [0, opts.preview, 264], opts.format === 'png' ? 'image/png' : 'image/jpeg', opts.quality, transfers);
   let before = null;
-  try {
-    // same framing as the result (border trim, film rebate) so the before/after slider lines up; a negative is shown
-    // as its plain inversion
-    const b = s.render(region, { ...OFF, trimBorder: !!settings.trimBorder, negative: settings.negative || 'off', maxSide: opts.preview || 1600 }).image;
-    before = await createImageBitmap(new ImageData(b.data, b.width, b.height));
-    transfers.push(before);
-  } catch (e) { /* compare view will show only the result */ }
-  return { msg: { ...out, before, info, quad: region.quad, kind: region.kind, source: region.source, conf: region.conf || 0, partial: !!region.partial,
+  if (opts.before !== false) {
+    try { [before] = await encode(s.before(region, info, settings, opts.preview), [opts.preview], '', 0, transfers); }
+    catch (e) { /* compare view will show only the result */ }
+  }
+  return { msg: { blob, preview, thumb, before, w, h, info, quad: region.quad, kind: region.kind, source: region.source, conf: region.conf || 0, partial: !!region.partial,
     imageArea: !!region.imageArea, outer: region.outer || null, tilt: region.tilt || 0 }, transfers };
 }
 
@@ -111,7 +112,7 @@ async function handle(m) {
       const an = s.analyze({ mode: m.mode || 'auto' });
       const regions = [], transfers = [];
       for (let k = 0; k < an.regions.length; k++) {
-        const r = await renderOne(s, an.regions[k], (m.settings && m.settings[k]) || m.settingsAll || {}, m.opts || {});
+        const r = await renderOne(s, an.regions[k], m.settingsAll || {}, m.opts);
         regions.push(r.msg); transfers.push(...r.transfers);
         postMessage({ t: 'progress', id: m.id, done: k + 1, total: an.regions.length });
       }
@@ -122,7 +123,7 @@ async function handle(m) {
       if (!s && m.img) { s = new FP.Session(asImage(m.img)); keep(m.id, s); }
       if (!s) { postMessage({ t: 'need-source', id: m.id, req: m.req }); return; }
       keep(m.id, s);
-      const r = await renderOne(s, m.region, m.settings || {}, m.opts || {});
+      const r = await renderOne(s, m.region, m.settings || {}, m.opts);
       postMessage({ t: 'rendered', id: m.id, req: m.req, index: m.index, region: r.msg }, r.transfers);
     } else if (m.t === 'drop') {
       // the photo was removed on the page
@@ -131,7 +132,7 @@ async function handle(m) {
   } catch (err) {
     const message = errText(err);
     // after a WebAssembly abort (usually out of memory) every later call fails: ask to be replaced
-    if (FATAL.test(message) || typeof err === 'number') { dead = true; postMessage({ t: 'crashed', id: m.id, req: m.req, message }); }
+    if (FATAL.test(message) || /^\d+$/.test(message)) { dead = true; postMessage({ t: 'crashed', id: m.id, req: m.req, message }); }
     else postMessage({ t: 'error', id: m.id, req: m.req, message });
   }
 }

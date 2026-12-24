@@ -49,8 +49,8 @@ async def main():
         print(f"  info  Film negative hint shown: {'yes' if 'negative' in notes.lower() else 'no'}")
         await page.screenshot(path=str(out / '1_negative.png'))
         await page.select_option('#neg', 'color'); await idle(page)
-        info = await selected(page, '({ steps: p.info.steps, w: p.w, h: p.h, bw: p.beforeBmp && p.beforeBmp.width, '
-                                    'bh: p.beforeBmp && p.beforeBmp.height, rebate: !!(p.info.negative && p.info.negative.rebate) })')
+        info = await selected(page, '({ steps: p.info.steps, w: p.w, h: p.h, rebate: !!(p.info.negative && p.info.negative.rebate) })')
+        info['bw'], info['bh'] = await selected(page, 'createImageBitmap(p.before).then((b) => [b.width, b.height])')
         c.ok('negative' in info['steps'], 'Film negative: colour turns it into a positive', '>'.join(info['steps']))
         c.ok(info['rebate'] and 'rebate' in info['steps'], 'the unexposed film edge is cut off')
         aspect_ok = info['bw'] and abs(info['bw'] / info['bh'] - info['w'] / info['h']) < 0.01

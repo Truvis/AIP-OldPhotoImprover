@@ -9,9 +9,8 @@ Needs: npm run build (writes docs/)
 import asyncio
 import json
 import os
-import socket
+import re
 import struct
-import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -20,18 +19,11 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import ROOT, Checks, errors, launch, need, watch  # noqa: E402
+from helpers import STANDALONE, Checks, errors, launch, need, serve, watch  # noqa: E402
 
-DOCS = ROOT / 'docs'
 # the sample print has been cleaned: a print exists and nothing is queued or working
 SAMPLE_DONE = """() => { const t = document.querySelector('#strip .state');
   return !!document.querySelector('#strip img') && t && t.textContent === '' && !document.querySelector('#busy').classList.contains('on'); }"""
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
 
 
 def png_size(data):
@@ -41,12 +33,8 @@ def png_size(data):
 
 
 async def main():
-    need(DOCS / 'index.html', 'run npm run build first')
     c = Checks('webapp')
-    port = free_port()
-    server = subprocess.Popen(['node', str(ROOT / 'scripts' / 'serve.mjs'), str(DOCS), str(port)], stdout=subprocess.PIPE)
-    server.stdout.readline()                       # "serving ..." once it listens
-    base = f'http://localhost:{port}/'
+    server, base = serve()
     try:
         # ---- manifest and icons, straight from the server
         manifest = json.loads(urllib.request.urlopen(base + 'manifest.webmanifest').read())
@@ -98,17 +86,27 @@ async def main():
                 c.ok(not errors(logs), 'no console errors over http', '; '.join(errors(logs))[:200])
                 await ctx.close()
 
-            # ---- opened from disk as a single file: no manifest, no service worker, no errors
+            # ---- the standalone app, opened from disk: no manifest, no service worker, no errors
             browser = await launch(p)
             page = await (await browser.new_context()).new_page()
             logs = []
             watch(page, logs)
-            await page.goto((DOCS / 'index.html').as_uri())
+            await page.goto(need(STANDALONE, 'run npm run build first').as_uri())
             await page.wait_for_function(SAMPLE_DONE, timeout=180000)
             c.ok(not await page.evaluate("!!document.querySelector('link[rel=manifest]')"), 'no manifest when opened from disk')
             icons = await page.evaluate("[...document.querySelectorAll('link[rel=icon]')].map((l) => l.href.slice(0, 22))")
             c.ok(len(icons) == 2 and all(i.startswith('data:image/') for i in icons), 'favicons are embedded', str(icons))
             c.ok(not errors(logs), 'no console errors from disk', '; '.join(errors(logs))[:200])
+
+            # ---- options edited by hand in a copy of the standalone app
+            with tempfile.TemporaryDirectory() as folder:
+                html, n = re.subn(r'(<script type="application/json" id="config">)[^<]*', r'\1{"format":"png","sample":false,"maxSide":2000,"defaults":{"dust":0.9,"tone":0}}', STANDALONE.read_text())
+                copy = Path(folder) / 'my fixer.html'
+                copy.write_text(html)
+                await page.goto(copy.as_uri())
+                await page.wait_for_function("document.querySelector('#emptyTitle').textContent === 'Add your old photos'", timeout=60000)
+                got = await page.evaluate("['#fmt', '#s-dust', '#maxSide'].map((s) => document.querySelector(s).value || document.querySelector(s).textContent)")
+                c.ok(n == 1 and got == ['png', '90', '2000'], 'options edited in the file take effect, and no sample is opened', str(got))
             await browser.close()
     finally:
         server.terminate()

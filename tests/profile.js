@@ -2,7 +2,7 @@
 //
 // Usage: node tests/profile.js LONG_SIDE photo.png [photo.png ...]
 //   e.g. node tests/profile.js 4096 tests/corpus/PH10_coffee_12mp.png
-// Prints one line per photo (session set-up, analysis, each render stage, the "before" preview) and the totals.
+// Prints one line per photo (session set-up, analysis, each render stage, the "before" preview, an edit) and the totals.
 'use strict';
 const { loadPipeline, readPNG } = require('./common');
 
@@ -20,11 +20,11 @@ loadPipeline().then(({ cv, FP }) => {
     const t0 = Date.now(); const sess = new FP.Session(img); const t1 = Date.now();
     const an = sess.analyze({}); const t2 = Date.now();
     const r = sess.render(an.regions[0], {}); const t3 = Date.now();
-    // the plain "before" picture the worker renders for the compare view (every correction off, 1600 px)
-    sess.render(an.regions[0], { color: 0, fade: 0, contrast: 0, vibrance: 0, dust: 0, scratches: 0, descreen: 0, glare: 0, denoise: 0, sharpen: 0, flatten: 0, trimBorder: false, tone: 0, maxSide: 1600 });
-    const t4 = Date.now();
+    // the plain "before" picture for the compare view, and an edit that starts from the checkpoint
+    sess.before(an.regions[0], r.info, {}, 1600); const t4 = Date.now();
+    sess.render(an.regions[0], { contrast: 0.6 }); const t5 = Date.now();
     sess.dispose();
-    const ms = { session: t1 - t0, analyze: t2 - t1, ...r.info.ms, renderTotal: t3 - t2, beforePreview: t4 - t3 };
+    const ms = { session: t1 - t0, analyze: t2 - t1, ...r.info.ms, renderTotal: t3 - t2, beforePreview: t4 - t3, edit: t5 - t4 };
     for (const [k, v] of Object.entries(ms)) tot[k] = (tot[k] || 0) + v;
     console.log(f.split(/[\\/]/).pop().slice(-24).padEnd(24), `${img.width}x${img.height}`, JSON.stringify(ms));
   }

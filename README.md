@@ -4,7 +4,9 @@
 
 Fixer cleans up photos of old prints, in the browser. Give it a phone photo or a flatbed scan of a print: it finds the
 print, squares it up, crops away the background and the paper border, removes dust, scratches and newspaper dots, and
-brings back faded colour and tone. Everything runs on your own device; photos are never uploaded.
+brings back faded colour and tone. Everything runs on your own device; photos are never uploaded. It comes as a
+[web page](https://tools.truv.is/fixer/), a [single HTML file](#as-a-single-html-file) and a
+[Docker container](#with-docker) that can work from a folder of scans.
 
 **Try it: [tools.truv.is/fixer](https://tools.truv.is/fixer/)**
 
@@ -12,7 +14,7 @@ brings back faded colour and tone. Everything runs on your own device; photos ar
 
 **Contents:** [What it does](#what-it-does) · [Use it](#use-it) · [The app](#the-app) · [How it works](#how-it-works) ·
 [Why each step works](#why-each-step-works) · [Samples](#samples) · [How well it works](#how-well-it-works) ·
-[Limits](#limits) · [Privacy](#privacy) · [Build from source](#build-from-source) · [Tests](#tests) ·
+[Limits](#limits) · [Speed and memory](#speed-and-memory) · [Privacy](#privacy) · [Build from source](#build-from-source) · [Tests](#tests) ·
 [Where the pictures come from](#where-the-pictures-come-from) · [Licence](#licence)
 
 Every picture in this README was made by running the app's own pipeline on synthetic test photos built from
@@ -31,23 +33,85 @@ found. [Where the pictures come from](#where-the-pictures-come-from) explains ho
 - **Combines shots** of a glossy print taken at slightly different angles to remove glare.
 - **Turns film negatives**, colour and black-and-white, into positives.
 - Opens JPEG, PNG, WebP, GIF, AVIF and TIFF (8 and 16 bit, all common compressions), and HEIC in Safari.
-- Saves JPEG or PNG, one photo at a time or all of them as a zip.
+- **Turns** sideways pictures upright with the Rotate button.
+- Takes single photos, whole folders dropped on the page, or a folder on your server; saves JPEG or PNG, one at a time,
+  all as a zip, or back into that folder.
 
 ## Use it
 
 - **On the web**: open the demo at [https://tools.truv.is/fixer/](https://tools.truv.is/fixer/). To keep it as an
   app that works offline, install it: in Chrome or Edge use the install button in the address bar; on iPhone or iPad
   use Share, then Add to Home Screen.
-- **As a single file**: download [`docs/index.html`](docs/index.html) and open it in a current Chrome, Edge, Firefox
-  or Safari. It works fully offline; installing it as an app needs the hosted version.
-- **On your own web server**: run `npm install` and `npm run package` ([Build from source](#build-from-source)) to
-  get `dist/fixer-site.zip`. It holds one folder, `fixer/`, with the whole site (everything in `docs/`), the licence
-  files and `HOSTING.txt`. Upload the folder's contents to any static web host, at the site's root or in a
-  sub-folder: every path is relative. Serve it over HTTPS so the app can be installed and used offline. Keep the
-  files together: on its own, a hosted `index.html` would still ask its server for `sw.js` (offline support) and
-  find nothing there.
+- **On your own computer or network**: as [one HTML file](#as-a-single-html-file), [with Docker](#with-docker), or on
+  [any web host](#on-a-web-host).
 
-### Publish your own copy on GitHub Pages
+### As a single HTML file
+
+`npm install` and `npm run build` write `dist/fixer.html`: the whole app in one 5 MB file. Open it in a current Chrome,
+Edge, Firefox or Safari; it needs no server and no internet. To change its [options](#options), edit the
+`<script type="application/json" id="config">` line near its end, or `fixer.config.json` before building.
+([`docs/index.html`](docs/index.html) is the same app for a web host. It also opens from disk, so without Node you can
+simply download that.)
+
+### With Docker
+
+```
+docker compose up -d
+```
+
+Then open http://localhost:8080/. [`compose.yaml`](compose.yaml) turns on **local storage**: put scans in `./photos`,
+choose **Add from folder**, and **Save all to folder** writes the results to `./photos/fixed`. Originals are never
+changed, an existing result is never replaced (the new one gets a number), and photos that already have a result are not
+added again.
+
+Without storage, the container only serves the page:
+
+```
+docker build -t fixer . && docker run --rm -p 127.0.0.1:8080:8080 fixer
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `FIXER_STORAGE` | off | Photo folder inside the container, such as `/photos` (mount one there) |
+| `FIXER_HOST` | none | Host names that may use the photo folder, separated by commas; localhost and IP addresses always may |
+| `FIXER_MAX_MB` | 200 | Largest file that can be saved |
+| `PORT` | 8080 | Port the server listens on |
+| `PUID`, `PGID` | 1000 | For `compose.yaml`: the user who owns `./photos` (see `id -u` and `id -g`) |
+
+**Who can see the folder.** Photos are still cleaned in the browser, but with storage on the server hands out the photos
+in the folder and takes in results, and Fixer has no accounts: anyone who can reach the port can see those photos. So
+storage is off unless asked for, and `compose.yaml` publishes the port to your own computer only. To share it, put a
+proxy that handles HTTPS and signing in (Caddy, Traefik, nginx, Authelia and the like) in front, and set `FIXER_HOST` to
+the name people use. Browsers offer installing and offline use only over HTTPS or on localhost.
+
+The container follows the [OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Docker_Security_Cheat_Sheet.html) and
+[Node.js](https://github.com/nodejs/docker-node/blob/main/docs/BestPractices.md) advice: an ordinary user, a read-only
+file system, no capabilities, no new privileges, and no npm packages at all. The same server runs without Docker:
+`npm run serve`, or `FIXER_STORAGE=~/scans npm run serve`.
+
+### Options
+
+[`fixer.config.json`](fixer.config.json) sets the page's options, for every way of running it. The build puts them into
+the page; the container reads the file when it starts. What someone chooses in the app is remembered in their browser and
+wins over these.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `format` | `"jpeg"` | File type to save: `"jpeg"` or `"png"` |
+| `quality` | `0.92` | JPEG quality, 0.5 to 1 |
+| `maxSide` | `4096` | Photos are cleaned at up to this many pixels on the long side, 1000 to 6000. More needs more memory: about 0.5 GB per engine at 4096, 1 GB at 6000 |
+| `engines` | `0` | Photos cleaned at the same time, 1 to 8; 0 chooses by the computer's cores and memory |
+| `sample` | `true` | Whether to open with the sample print |
+| `defaults` | `{}` | Starting settings, such as `{"dust": 0.8, "tone": 0, "trimBorder": false}`: any of `color`, `fade`, `contrast`, `vibrance`, `dust`, `scratches`, `descreen`, `flatten`, `glare`, `denoise`, `sharpen`, `tone` (0 to 1), `brightness` (-0.5 to 0.5), `trimBorder` (true or false), `mono` (`"auto"`, `"mono"`, `"color"`) |
+
+### On a web host
+
+`npm run package` makes `dist/fixer-site.zip`. It holds one folder, `fixer/`, with the whole site (everything in
+`docs/`), the licence files and `HOSTING.txt`. Upload the folder's contents to any static web host, at the site's root or
+in a sub-folder: every path is relative. Serve it over HTTPS so the app can be installed and used offline, and keep the
+files together.
+
+#### GitHub Pages
 
 1. In the repository, open **Settings**, then **Pages**. Under **Build and deployment**, set **Source** to
    **Deploy from a branch**, pick the **main** branch and the **/docs** folder, and save.
@@ -59,9 +123,9 @@ and commit the updated `docs/`.
 
 ## The app
 
-Add photos with **Add photos**, by dropping them anywhere on the page, or by pasting. Each one is cleaned up
+Add photos with **Add photos**, by dropping them (or a folder of them) anywhere on the page, or by pasting. Each one is cleaned up
 automatically as soon as it arrives, and gets a tile in the album; a flatbed scan with three prints on it becomes three
-photos. The four views show the same print in different ways:
+photos. The four views show the same print in different ways, and **Rotate** turns it a quarter turn:
 
 ![The Result view: the cleaned sample print, with the controls for this photo on the right](assets/screenshot.png)
 
@@ -79,9 +143,10 @@ Clear all are under the picture. Here a wide scratch on a test print, which auto
 
 **The album and what was done.** Below the picture is the album of every print added, ready for **Download all**.
 **What was done to this photo** lists each fix in plain words (here: found and squared up the print, evened the
-lighting, removed 202 dust specks and 7 scratches, rebalanced the faded colours, restored the range from black to
+lighting, removed 192 dust specks and 6 scratches, rebalanced the faded colours, restored the range from black to
 white, trimmed the white border). **Fine-tune this photo** has a slider for the strength of every stage, plus the
-photo type, colour and film-negative settings.
+photo type, colour and film-negative settings. If you close the page with results you have not saved, the browser asks
+first.
 
 <p align="center"><img src="assets/readme/app-album.jpg" alt="A batch of test photos in the album, with the list of fixes for the selected one" width="820"></p>
 
@@ -109,7 +174,7 @@ pixel what the app produces with its default settings.
 3. **Even the lighting** of phone photos with a smooth light field measured on the print's white border or on the
    table round it, filled in between the four edges with a Coons patch.
 4. **Crop to the picture.** White paper borders and dark album bands show up as long, straight steps in brightness and
-   are cut off.
+   are cut off, and a last look at full size shaves off any thin line of paper left at the edges.
 5. **Remove halftone dots** (newspaper and magazine prints) when tiles across the picture agree on a printing screen;
    **remove dust and scratches** found as outliers from a small and a large median, filled by Telea inpainting [2].
 6. **Restore colour and tone.** Black-and-white prints are recognised by a tint that follows the tone. Faded colour is
@@ -270,24 +335,33 @@ correctly left uncropped as its test requires, so its result is not aligned with
 colour difference (18.0) mostly measures that. All of these are the neutral-settings numbers `npm test` uses (no
 toning, no border crop), because the ground truth is neutral and keeps each print's border.
 
-In Node, one engine took 0.7 to 3.8 seconds per photo on this corpus on the machine that made these figures, the
-12 MP photo being the slowest.
-
 ## Limits
 
 - **Wide scratches and large stains** are left for the Spots tool. The scratch filter catches lines up to about half
   the width of its large median window (13 px on the cat print above); the bright scratch on that print is 6 to 7 px
   wide, at that limit, and survives automatic mode, as the [stage strip](#how-it-works) shows. Faint hairline
-  scratches are often missed too. Turning **Scratches and cracks** up catches more, but can also remove real thin
-  details such as poles, wires or tripod legs.
+  scratches are often missed too, and so is a scratch with a speck touching it, which makes it look too wide. Turning
+  **Scratches and cracks** up catches more, but can also remove real thin details such as poles, wires or tripod legs.
 - **Glare in a single photo** is only repaired when it is small (the **Glare spots** slider, off by default). Large
   glare needs two to five shots and **Combine shots**.
 - **Curled prints** have no straight edges, so their outline is less exact (17.6 px at the worst corner in the corpus).
 - **Halftone removal** leaves a faint trace of the screen in flat, light areas, visible when zoomed in.
 - **Clean colour prints** are not always left exactly as they were: in the corpus two of them move by 2.5 and 2.8 in
-  colour difference. Fine-tune can turn any stage down.
+  colour difference. Most of that is the **Local contrast** slider's work: at 0 they move by 1.1 and 1.0.
+- **HEIC** photos open only where the browser can decode them, which today is Safari.
 - The test corpus is synthetic. It is built to be hard (two fading models, many backgrounds, real public-domain
   pictures), but real damage varies more than any simulator.
+
+## Speed and memory
+
+A 12 MP photo takes about 4 seconds from adding it to the finished result on a 4-core machine, and a slider change about
+one: the engine keeps the picture as it was before the colour stages, so only a change to the crop, dust, scratches,
+lighting, dots or glare starts from the beginning. Computers with at least 4 cores and 8 GB of memory start a second
+engine when photos are waiting, and those with 8 cores a third; phones keep one. Photos are cleaned at up to 4096 pixels
+on the long side, and tried again at 2600 if an engine runs out of memory.
+
+The album keeps finished pictures as compressed files and decodes only those on screen, so each further photo costs a few
+megabytes: about 6 MB for a 2 MP photo in the test that measured it.
 
 ## Privacy
 
@@ -295,16 +369,22 @@ Fixer is one HTML file with everything inside it: the image engine (OpenCV.js, w
 the pipeline, the TIFF decoders, the fonts, the icons and the sample print. There is no CDN, no analytics and no
 upload; photos stay in the page's memory. Opened from disk, the page makes no requests at all. Hosted, it asks its own
 server only for the app's own files (the service worker, which stores the page, manifest and icons for offline use),
-and never contacts any other host. [`tests/e2e/no_network.py`](tests/e2e/no_network.py) checks both, including
-requests from the engine workers.
+and never contacts any other host.
+
+You need not take that on trust: the page carries a
+[content security policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP) that makes the browser refuse any
+connection, and any script that was not part of the build. [`tests/e2e/no_network.py`](tests/e2e/no_network.py) checks
+both halves: that the page and its engines ask for nothing, and that the browser stops every usual way of sending data
+out. The one exception is the container's [photo folder](#with-docker): when it is on, the page may talk to its own
+server, and says so at the top.
 
 ## Build from source
 
-Needs [Node.js](https://nodejs.org/) 18 or newer. These commands are the same in bash, zsh, fish and PowerShell:
+Needs [Node.js](https://nodejs.org/) 18.17 or newer. These commands are the same in bash, zsh, fish and PowerShell:
 
 ```
 npm install        # the pinned dependencies: OpenCV.js, UTIF.js, pako, the two fonts, and pngjs for the tests
-npm run build      # writes docs/: index.html, manifest.webmanifest, sw.js, icons and the screenshot
+npm run build      # writes dist/fixer.html, the standalone app, and docs/, the site for web hosts and Docker
 npm run serve      # serves docs/ at http://localhost:8080/, with install and offline support
 npm run package    # builds, then writes dist/fixer-site.zip: the site and its licences, ready to upload to a host
 ```
@@ -321,21 +401,19 @@ build` makes from `src/` and the pinned packages; rebuilding gives the same file
 | `src/worker.js` | The engine worker: receives photos and settings, runs the pipeline, sends results back |
 | `src/pipeline.js` | The image pipeline; runs in the worker and, for the tests, in Node |
 | `src/sw.js` | The service worker, for offline use |
+| `fixer.config.json` | [Options](#options) for the page |
+| `server.mjs`, `Dockerfile`, `compose.yaml` | The server, with its optional photo folder, and the container |
 | `scripts/build.mjs` | The build: inlines everything into one page and writes the web-app files |
-| `scripts/serve.mjs` | A small local web server for trying the built site |
 | `scripts/package.mjs` | Zips the built site with its licence files and hosting notes, for any web host |
 | `scripts/make-icons.py`, `scripts/make-screenshot.py` | Regenerate the icons and the install-dialog screenshot |
 | `scripts/make-readme-images.py`, `scripts/readme-renders.js`, `scripts/make-readme-screens.py` | Regenerate the README's figures and app screenshots |
 | `assets/` | The sample print, the icon source, the rendered icons and the README images ([details](assets/README.md)) |
-| `docs/` | The built site that GitHub Pages publishes |
+| `docs/` | The built site, for GitHub Pages, web hosts and the container |
 | `tests/` | Test corpus generator, Node runner, scoring and browser tests |
 | `licenses/`, `THIRD_PARTY_NOTICES.md` | Third-party licences |
 
 Every source file opens with a comment that explains its part, and each function is described where it is defined:
 what it takes, what it returns, and why it works the way it does.
-
-Computers with at least 4 cores and 8 GB of memory start a second engine when photos are waiting; phones keep one.
-Photos are cleaned at up to 4096 pixels on the long side, and tried again at 2600 if an engine runs out of memory.
 
 ## Tests
 
@@ -356,7 +434,7 @@ Then, with the environment active (these commands are the same in every shell):
 
 ```
 python tests/make_corpus.py        # the synthetic photos and their ground truth, in tests/corpus/
-npm test                           # runs the pipeline over them in Node; results in tests/out/
+npm test                           # the pipeline's edge cases, the server, then every photo; results in tests/out/
 python tests/score.py              # compares the results with the ground truth
 ```
 
@@ -376,9 +454,11 @@ python tests/e2e/controls.py       # crop, tone, brightness, a hand-set crop and
 python tests/e2e/spots.py          # the Spots tool and Undo
 python tests/e2e/negative.py       # film negatives
 python tests/e2e/engines.py        # one engine against two: identical results
+python tests/e2e/edge.py           # wrong moments and odd files: removals, crashes, tiny pictures, folders, Rotate
 npm run build
 python tests/e2e/webapp.py         # the built site: installable, works offline, clean from disk
-python tests/e2e/no_network.py     # the page never contacts another server, from disk or hosted
+python tests/e2e/no_network.py     # the page never contacts another server, and the browser would not let it
+python tests/e2e/storage.py        # the photo folder; add an address and a folder to test a running container
 ```
 
 More tools: `tests/profile.js` (time per stage), `tests/mem_probe.js` (memory per photo size),

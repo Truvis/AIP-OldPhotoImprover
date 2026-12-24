@@ -1,0 +1,8 @@
+{
+  "format": "jpeg",
+  "quality": 0.92,
+  "maxSide": 4096,
+  "engines": 0,
+  "sample": true,
+  "defaults": {}
+}

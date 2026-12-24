@@ -1,0 +1,8 @@
+# only what the Dockerfile copies
+*
+!server.mjs
+!fixer.config.json
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!licenses
+!docs

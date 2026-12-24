@@ -6,12 +6,16 @@ CHROME=/path/to/chrome to use an installed Chrome or Chromium instead.
 """
 import base64
 import os
+import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEBUG_HTML = ROOT / 'build' / 'fixer.debug.html'
+DOCS = ROOT / 'docs'
+STANDALONE = ROOT / 'dist' / 'fixer.html'
 CORPUS = ROOT / 'tests' / 'corpus'
 OUT = ROOT / 'tests' / 'e2e' / 'out'
 
@@ -32,6 +36,17 @@ def out_dir(test):
     d = OUT / test
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def serve(**env):
+    """Start server.mjs on a free port with extra environment settings; returns (process, address)."""
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    need(DOCS / 'index.html', 'run npm run build first')
+    server = subprocess.Popen(['node', str(ROOT / 'server.mjs')], stdout=subprocess.PIPE, env={**os.environ, 'PORT': str(port), **env})
+    server.stdout.readline()                       # "Fixer is at ..." once it listens
+    return server, f'http://localhost:{port}/'
 
 
 async def launch(p):

@@ -1,12 +1,17 @@
 <!DOCTYPE html>
 <!--
-  Fixer page template. scripts/build.mjs fills each double-brace placeholder (fonts, favicons, link-preview tags,
-  OpenCV.js, the pipeline, the worker, the sample print, the TIFF decoders and the app) and writes one self-contained
-  HTML file to docs/index.html. Nothing is loaded from the network at run time.
+  Fixer page template. scripts/build.mjs fills each double-brace placeholder (fonts, favicons, link-preview tags, the
+  options, the engine, the sample print, the TIFF decoders and the app) and writes self-contained HTML files:
+  docs/index.html for a web host, and dist/fixer.html, the standalone app, without the SITE_ONLY part. Nothing is loaded
+  from the network at run time.
 -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- Browser-enforced privacy: this policy lets the page connect to nothing at all (data: is the engine's own embedded
+     binary), so photos cannot leave it. The build fills in the hashes of the scripts below. unsafe-eval is for OpenCV.js.
+     server.mjs adds 'self' to connect-src only when its photo folder is on. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src {{SCRIPT_HASHES}} 'unsafe-eval'; worker-src blob: 'self'; connect-src data:; img-src 'self' data: blob:; font-src data:; style-src 'unsafe-inline'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fixer: old photo cleanup</title>
 <!-- What the app is, for search results, browser tabs and home screens. -->
@@ -28,7 +33,7 @@
 <!-- Icons. The two favicons are embedded, so they also show when the page is opened as a single file from disk. -->
 <link rel="icon" href="{{FAVICON_SVG}}" type="image/svg+xml">
 <link rel="icon" href="{{FAVICON_PNG}}" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+{{SITE_ONLY}}<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <script>
   // Install and offline support: the web-app manifest and the service worker (sw.js) are used only when the page is
   // served over http(s). Opened from disk, both are skipped, because browsers refuse them on file:// pages.
@@ -41,7 +46,7 @@
     }
   }
 </script>
-<style>
+{{/SITE_ONLY}}<style>
 /*
 VOICE: careful and plain, like an archivist's note pinned to an album; the tool first, words second.
 IDEA: the black album page. Every result is mounted with cream photo corners and captioned in white-ink handwriting.
@@ -80,7 +85,8 @@ h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01e
 .stage{grid-area:stage}.panel{grid-area:panel}.album{grid-area:album}
 /* ---- stage: view switcher, then the print mounted with four cream photo corners */
 .stage{display:flex;flex-direction:column;align-items:center}
-.views{display:flex;gap:4px;align-self:flex-start;border:1px solid var(--line);border-radius:3px;padding:3px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-self:stretch;align-items:center;justify-content:space-between}
+.views{display:flex;gap:4px;border:1px solid var(--line);border-radius:3px;padding:3px}
 .views button{min-height:38px;padding:0 14px;border:0;background:transparent;border-radius:2px;cursor:pointer;color:var(--dim)}
 .views button[aria-pressed=true]{background:var(--raised);color:var(--cream)}
 .well{position:relative;width:100%;height:min(66vh,760px);min-height:320px;display:grid;place-items:center;touch-action:none}
@@ -175,7 +181,7 @@ details ul{margin:6px 0 0;padding-left:18px}
 .sample-note{font-size:13px;color:var(--dim);margin:2px 0 0}
 /* ---- narrow screens stack the desk; reduced motion turns the animations off */
 @media (max-width:960px){.desk{grid-template-columns:minmax(0,1fr);grid-template-areas:'stage' 'album' 'panel'}}
-@media (max-width:720px){h1{font-size:34px}.well{height:62vh;min-height:280px}}
+@media (max-width:720px){h1{font-size:34px}.well{height:62vh;min-height:280px}.views button{padding:0 10px;white-space:nowrap}}
 @media (prefers-reduced-motion:reduce){.develop{animation:none}.busy::before{animation:none;width:100%;opacity:.5}}
 </style>
 </head>
@@ -184,24 +190,29 @@ details ul{margin:6px 0 0;padding-left:18px}
 <header class="top">
   <div>
     <h1>Fixer</h1>
-    <p class="sub">Add photos of old prints, taken with a phone or a scanner. Each one is cropped to the picture, straightened, cleaned of dust, stains and newspaper dots, and its faded tones are brought back. Your photos never leave this device.</p>
+    <p class="sub">Add photos of old prints, taken with a phone or a scanner. Each one is cropped to the picture, straightened, cleaned of dust, stains and newspaper dots, and its faded tones are brought back. <span data-privacy>Your photos never leave this device.</span></p>
   </div>
   <div class="actions">
     <button class="btn primary" id="addBtn" type="button">Add photos</button>
+    <button class="btn" id="folderAdd" type="button" hidden>Add from folder</button>
     <button class="btn" id="dlAll" type="button" disabled>Download all</button>
+    <button class="btn" id="folderSaveAll" type="button" disabled hidden>Save all to folder</button>
     <input id="file" type="file" accept="image/*,.tif,.tiff,.heic,.heif" multiple hidden>
   </div>
 </header>
 
 <main class="desk">
-  <!-- Stage: view switcher; the selected print on a canvas, mounted with four photo corners; the empty-state message
+  <!-- Stage: view switcher and Rotate; the selected print on a canvas, mounted with four photo corners; the empty-state message
        and progress bar; caption and notes; then the tool rows for the Crop and Spots views. app.js draws the canvas. -->
   <section class="stage" aria-label="Selected photo">
-    <div class="views" role="group" aria-label="View">
-      <button type="button" data-view="result" aria-pressed="true">Result</button>
-      <button type="button" data-view="compare" aria-pressed="false">Before and after</button>
-      <button type="button" data-view="crop" aria-pressed="false">Crop</button>
-      <button type="button" data-view="spots" aria-pressed="false">Spots</button>
+    <div class="bar">
+      <div class="views" role="group" aria-label="View">
+        <button type="button" data-view="result" aria-pressed="true">Result</button>
+        <button type="button" data-view="compare" aria-pressed="false">Before and after</button>
+        <button type="button" data-view="crop" aria-pressed="false">Crop</button>
+        <button type="button" data-view="spots" aria-pressed="false">Spots</button>
+      </div>
+      <button class="btn" type="button" id="rotate" disabled title="Turn the picture a quarter turn clockwise">Rotate</button>
     </div>
     <div class="well" id="well">
       <figure class="mount" id="mount" hidden>
@@ -239,6 +250,7 @@ details ul{margin:6px 0 0;padding-left:18px}
       <label class="check"><input type="checkbox" id="trim" checked> Crop to the picture</label>
       <label class="check"><input type="checkbox" id="tone" checked> Keep the print's original tone</label>
       <button class="btn primary" type="button" id="dl" disabled style="width:100%;margin-top:6px">Download this photo</button>
+      <button class="btn" type="button" id="folderSave" disabled hidden style="width:100%;margin-top:8px">Save to folder</button>
     </div>
     <details id="fine"><summary>Fine-tune this photo</summary>
       <label class="field" style="margin-top:10px"><span>What is this photo?</span>
@@ -281,7 +293,7 @@ details ul{margin:6px 0 0;padding-left:18px}
     <details><summary>Tips for the best results</summary>
       <ul>
         <li>Shoot in even daylight, phone parallel to the print, flash off.</li>
-        <li>Large photos are cleaned at up to 4096 pixels on the long side, which is plenty for prints.</li>
+        <li>Large photos are cleaned at up to <span id="maxSide">4096</span> pixels on the long side, which is plenty for prints.</li>
         <li>For several prints on a scanner, scan them together; each is cut out separately.</li>
         <li>JPEG, PNG, WebP and TIFF open in every browser; HEIC opens in Safari.</li>
       </ul>
@@ -308,7 +320,7 @@ details ul{margin:6px 0 0;padding-left:18px}
         <h2>Copyright</h2>
         <p>Copyright &copy; 2026 TRUValue Information Security. All rights reserved.</p>
         <p>Contact: <a href="mailto:truvis.thornton@truv.is">truvis.thornton@truv.is</a></p>
-        <p>Runs entirely in your browser. Your photos are never uploaded.</p>
+        <p data-privacy>Runs entirely in your browser. Your photos are never uploaded.</p>
       </div>
       <div>
         <h2>Credits</h2>
@@ -328,10 +340,11 @@ details ul{margin:6px 0 0;padding-left:18px}
 <div class="drop" id="drop"><div>Drop to add photos</div></div>
 <div class="toast" id="toast" role="status"></div>
 
-<!-- Engine code, kept as plain text: app.js joins these three blocks into one blob and starts it as a Web Worker. -->
-<script type="text/plain" id="cv-src">{{CV}}</script>
-<script type="text/plain" id="fixer-src">{{PIPELINE}}</script>
-<script type="text/plain" id="worker-src">{{WORKER}}</script>
+<!-- Options, as JSON: format, quality, maxSide, engines, sample and defaults (README, Config). Filled from
+     fixer.config.json by the build, or by server.mjs when it starts. In a copy of this file they can be edited here. -->
+<script type="application/json" id="config">{{CONFIG}}</script>
+<!-- Engine code (OpenCV.js, pipeline.js and worker.js), gzipped, as base64: app.js unpacks it and starts it as a Web Worker. -->
+<script type="text/plain" id="engine-src">{{ENGINE}}</script>
 <!-- The sample print shown on first start (a base64 JPEG). -->
 <script type="text/plain" id="demo-src">{{DEMO}}</script>
 <!-- TIFF support: pako (inflate) must load before UTIF.js, which picks it up as self.pako. -->

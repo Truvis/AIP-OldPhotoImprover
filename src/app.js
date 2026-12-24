@@ -2,13 +2,18 @@
   /* Fixer interface. Runs on the page; every image operation goes to an engine (a Web Worker running worker.js, see
    * "engines" below). Sections, in order: helpers, engines, adding photos (decoding, TIFF), results, re-rendering after
    * edits, the album strip, selection and notes, the viewer (result, compare, crop and spots views), panel controls,
-   * saving (single files and a zip), combining shots, input (picker, drag and drop, paste, keys) and start-up.
+   * saving (single files and a zip), the server's photo folder, combining shots, input (picker, drag and drop, paste,
+   * keys) and start-up.
    *
    * Data model, all in STATE:
    *   srcs    the photos the user added: {id, name, file, status: queued | working | done | error, mode, settings,
-   *           engine (which engine holds it), preview, w, h, ...}
-   *   prints  results, one per print found in a photo: {id, srcId, index, count, region, settings, blob, previewBmp,
-   *           beforeBmp, thumb, info, dirty (needs a render), pendingReq (render in flight), ...}
+   *           engine (which engine holds it), preview, w, h, ...}. A photo in the server's folder has inFolder instead of
+   *           a file, and combined shots have shots (the photos to merge) until the merged file exists.
+   *   prints  results, one per print found in a photo and in the order of srcs: {id, srcId, index, count, region,
+   *           settings, blob, preview, before, thumb, info, dirty (needs a render), pendingReq (render in flight),
+   *           saved, ...}
+   * Pictures are held as compressed Blobs, never as bitmaps, so an album of hundreds of photos stays small in memory;
+   * bitmap() decodes the few that are on screen.
    *   sel     id of the selected print; view: 'result' | 'compare' | 'crop' | 'spots'
    * The whole file is one block, so nothing leaks into the page's global scope. */
   'use strict';
@@ -19,13 +24,35 @@
     busy: $('#busy'), caption: $('#caption'), notes: $('#notes'), croptools: $('#croptools'), strip: $('#strip'), sliders: $('#sliders'),
     mode: $('#mode'), mono: $('#mono'), neg: $('#neg'), trim: $('#trim'), tone: $('#tone'), fmt: $('#fmt'), dl: $('#dl'), dlAll: $('#dlAll'), steps: $('#steps'),
     spottools: $('#spottools'), spotUndo: $('#spotUndo'), spotClear: $('#spotClear'),
+    rotate: $('#rotate'), folderAdd: $('#folderAdd'), folderSave: $('#folderSave'), folderSaveAll: $('#folderSaveAll'),
     file: $('#file'), drop: $('#drop'), toast: $('#toast'), mergebar: $('#mergebar'), mergeCount: $('#mergeCount'), albumTitle: $('#albumTitle'),
   };
+  // Options from the page's config block: fixer.config.json at build time, or the server's copy (see README, Config).
+  const CONFIG = (() => { try { return JSON.parse($('#config').textContent) || {}; } catch (e) { return {}; } })();
   // default settings for a new photo; mirrors DEFAULTS in pipeline.js (strengths 0..1)
   const DEF = { color: 0.85, fade: 0.7, contrast: 0.35, vibrance: 0.5, dust: 0.6, scratches: 0.5, descreen: 0.7, glare: 0, denoise: 0.25, sharpen: 0.35, brightness: 0, flatten: 0.8, mono: 'auto', tone: 0.7, trimBorder: true, negative: 'off' };
+  const CHOICES = { mono: ['auto', 'mono', 'color'], negative: ['off', 'color', 'bw'] };
+  /** Settings from outside (config, saved preferences): known names with sensible values; the rest from base. */
+  function cleanSettings(from, base) {
+    const out = { ...base };
+    for (const k of Object.keys(DEF)) {
+      const v = from ? from[k] : undefined;
+      if (typeof v !== typeof DEF[k] || (CHOICES[k] && !CHOICES[k].includes(v))) continue;
+      if (typeof v !== 'number') out[k] = v;
+      else if (Number.isFinite(v)) out[k] = Math.min(k === 'brightness' ? 0.5 : 1, Math.max(k === 'brightness' ? -0.5 : 0, v));
+    }
+    return out;
+  }
+  const BASE = cleanSettings(CONFIG.defaults, DEF);
+  // a number from the config, limited to lo..hi; anything else gives the fallback
+  const configNumber = (v, lo, hi, fallback) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback);
   // Working size: the engine's memory is capped (1 GiB in this OpenCV.js build), so photos are cleaned at up to
-  // 4096 px on the long side (about 12.6 MP). After a crash the photo is retried once at 2600 px.
-  const MAX_SIDE = 4096, RETRY_SIDE = 2600;
+  // 4096 px on the long side (about 12.6 MP) unless the config says otherwise; 6000 px is about the most that fits.
+  // After a crash the photo is retried once at 2600 px.
+  const MAX_SIDE = configNumber(CONFIG.maxSide, 1000, 6000, 4096), RETRY_SIDE = Math.min(2600, MAX_SIDE), MERGE_SIDE = 3200;
+  // smallest picture worth cleaning (the pipeline needs a few pixels of margin)
+  const MIN_SIDE = 16;
+  const QUALITY = configNumber(CONFIG.quality, 0.5, 1, 0.92), PREVIEW = 1600;
   // scale that fits w x h within side px on the long side and 0.75 x side^2 pixels in all; never enlarges
   const fitScale = (w, h, side) => Math.min(1, side / Math.max(w, h), Math.sqrt(0.75 * side * side / (w * h)));
   // fine-tune sliders: [setting, label, help text, min, max]; min and max default to 0 and 100 (shown as percent)
@@ -44,7 +71,7 @@
     ['tone', 'Original tone', 'For black-and-white prints: how much of the print\'s own warm tone is put back after cleaning.'],
   ];
   // all interface state; see the data model at the top
-  const STATE = { srcs: [], prints: [], sel: null, view: 'result', split: 0.5, fmt: 'jpeg', req: 0, defaults: { ...DEF }, layout: null, drag: null, hover: null, spotSize: 0.012 };
+  const STATE = { srcs: [], prints: [], sel: null, view: 'result', split: 0.5, fmt: CONFIG.format === 'png' ? 'png' : 'jpeg', req: 0, defaults: { ...BASE }, layout: null, drag: null, hover: null, spotSize: 0.012 };
   // save service from a host page (see start-up); null in a normal browser
   let downloads = null;
 
@@ -54,27 +81,30 @@
   let toastT = 0;
   // a short message at the bottom of the page
   function toast(msg, ms = 3800) { el.toast.textContent = msg; el.toast.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => el.toast.classList.remove('on'), ms); }
-  // file name without its extension, made safe for saving
-  const baseName = (n) => (n || 'photo').replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80) || 'photo';
+  // file name without its extension, made safe for saving (cut by characters, so an emoji is never split)
+  const baseName = (n) => Array.from((n || '').replace(/\.[^.]+$/, '').replace(/[\x00-\x1f\\/:*?"<>|]+/g, '-')).slice(0, 80).join('') || 'photo';
+  const canvasBlob = (c, type, quality) => new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('Not enough memory to save this picture.'))), type, quality));
   // remembered defaults and file type (localStorage; skipped where storage is blocked)
-  function loadPrefs() { try { const p = JSON.parse(localStorage.getItem('fixer.prefs2') || '{}'); if (p.defaults) STATE.defaults = { ...DEF, ...p.defaults }; if (p.fmt) STATE.fmt = p.fmt; } catch (e) { /* storage unavailable */ } }
+  function loadPrefs() { try { const p = JSON.parse(localStorage.getItem('fixer.prefs2') || '{}'); STATE.defaults = cleanSettings(p.defaults, BASE); if (['jpeg', 'png'].includes(p.fmt)) STATE.fmt = p.fmt; } catch (e) { /* storage unavailable */ } }
   function savePrefs() { try { localStorage.setItem('fixer.prefs2', JSON.stringify({ defaults: STATE.defaults, fmt: STATE.fmt })); } catch (e) { /* storage unavailable */ } }
   // the selected print, a print's photo, and the options sent with every render
   const cur = () => STATE.prints.find((p) => p.id === STATE.sel) || null;
   const srcOf = (p) => STATE.srcs.find((s) => s.id === p.srcId);
-  const opts = () => ({ format: STATE.fmt, quality: 0.92, preview: 1600 });
+  const opts = () => ({ format: STATE.fmt, quality: QUALITY, preview: PREVIEW });
 
   // ---------------------------------------------------------------- engines
-  // Each image engine runs in its own worker. Machines with enough cores and memory get a second engine once
-  // there is a queue, so batches finish about twice as fast; phones and small machines keep one (each engine may
-  // use up to 1 GiB). An engine keeps the photos it opened, so edits go back to the engine that holds the photo.
+  // Each image engine runs in its own worker. Machines with enough cores and memory start a second engine once there is
+  // a queue, so batches finish about twice as fast, and big ones a third; phones and small machines keep one (each
+  // engine may use up to 1 GiB). An engine keeps the photos it opened, so edits go back to the engine that holds the
+  // photo.
   const ENGINE_MAX = (() => {
+    if (CONFIG.engines) return Math.round(configNumber(CONFIG.engines, 1, 8, 1));
     const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory;   // deviceMemory: Chromium only
     const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || !!(navigator.userAgentData && navigator.userAgentData.mobile);
-    return mobile || cores < 4 || (mem && mem < 8) ? 1 : 2;
+    return mobile || cores < 4 || (mem && mem < 8) ? 1 : cores < 8 ? 2 : 3;
   })();
-  const engines = [];   // { w, ready, lastBeat, job }
-  // workerURL: blob URL of the engine code, built once; everReady: an engine has started at least once
+  const engines = [];   // { w, ready, lastBeat, job: id of the photo it works on, settle: tells runOn the job is over }
+  // workerURL: promise of the engine code's address, made once; everReady: an engine has started at least once
   let workerURL = null, everReady = false;
   // true once any engine can take work
   const anyReady = () => engines.some((e) => e && e.ready);
@@ -90,39 +120,63 @@
     const free = ready.find((k) => !engineBusy(k));
     return free !== undefined ? free : holder >= 0 ? holder : ready[0];
   }
-  /** Starts engine k: a Worker built from the three script blocks in the page (OpenCV.js, pipeline, worker). */
+  // bytes of a base64 block in the page
+  function blockBytes(id) {
+    const bin = atob(document.getElementById(id).textContent.trim()), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+  /** Address of the engine code, unpacked once from the page (gzip, then base64; see scripts/build.mjs). */
+  async function engineURL() {
+    if (typeof DecompressionStream === 'undefined') throw new Error('This browser is too old. Fixer needs Chrome or Edge 80, Firefox 113, Safari 16.4 or newer.');
+    const code = await new Response(new Blob([blockBytes('engine-src')]).stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+    return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  }
+  // Why no engine can run, once that is certain; shown instead of the photo from then on.
+  let startError = '';
+  function cannotStart(why) { if (!anyReady()) { startError = why; refreshEmpty(); } }
+  /** Starts engine k. It takes work once it has reported ready. */
   function startEngine(k) {
-    if (!workerURL) {
-      const code = ['cv-src', 'fixer-src', 'worker-src'].map((id) => document.getElementById(id).textContent).join('\n;\n');
-      workerURL = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-    }
-    const e = { w: new Worker(workerURL), ready: false, lastBeat: Date.now(), job: null };
+    const e = { w: null, ready: false, lastBeat: Date.now(), job: null, settle: null };
     engines[k] = e;
-    e.w.onmessage = (ev) => { if (engines[k] !== e) return; e.lastBeat = Date.now(); onWorker(ev, k); };
-    e.w.onerror = (ev) => {
-      if (engines[k] !== e) return;
-      console.error(ev);
-      if (!everReady) showEmpty('The image engine failed to start', 'Your browser may block WebAssembly in this page. Try opening the file in a current Chrome, Edge, Firefox or Safari.');
-      else engineCrashed(k, 'stopped');
-    };
+    workerURL = workerURL || engineURL();
+    workerURL.then((url) => {
+      e.w = new Worker(url);
+      e.w.onmessage = (ev) => { if (engines[k] !== e) return; e.lastBeat = Date.now(); onWorker(ev, k); };
+      e.w.onerror = (ev) => {
+        if (engines[k] !== e) return;
+        console.error(ev);
+        if (!everReady) cannotStart('Your browser may block WebAssembly in this page. Try opening the file in a current Chrome, Edge, Firefox or Safari.');
+        else engineCrashed(k, 'stopped');
+      };
+    }).catch((err) => cannotStart(String(err.message || err)));
   }
   // send a message to engine k, transferring buffers instead of copying them
   const post = (k, msg, transfer) => engines[k].w.postMessage(msg, transfer || []);
-  // An engine is replaced after an out-of-memory abort or a hang; its photo in progress is retried once, smaller.
+  // the engine has answered for its photo, or never will: runOn goes on to the next one
+  function settle(e) { const done = e.settle; e.settle = null; if (done) done(); }
+  // a render is over, whatever its outcome: whoever waits for this print goes on
+  function endRender(p) { pendingNeed.delete(p.pendingReq); p.pendingReq = 0; const done = p.resolveWait; p.resolveWait = null; if (done) done(); }
+  // a render that failed keeps the previous result
+  function failRender(p, why) { endRender(p); p.dirty = false; setBusy(); renderStrip(); toast(`Could not apply the change. ${why}`, 6000); }
+  // An engine is replaced after an out-of-memory abort or a hang. Its photo in progress is retried once, smaller; a
+  // render is retried once, then the previous result is kept (otherwise it would crash every new engine in turn).
   function engineCrashed(k, why) {
     console.warn(`image engine ${k + 1} restarted:`, why);
-    try { engines[k].w.terminate(); } catch (e) { /* already gone */ }
+    const old = engines[k];
+    try { old.w.terminate(); } catch (e) { /* already gone */ }
     const s = STATE.srcs.find((x) => x.status === 'working' && x.engine === k);
-    if (s) {
-      if (!s.file) failSource(s, new Error('Ran out of memory while combining the shots. Try two or three shots instead.'));
-      else if ((s.maxSide || MAX_SIDE) > RETRY_SIDE) { s.maxSide = RETRY_SIDE; s.retried = true; s.status = 'queued'; s.progress = ''; }
-      else failSource(s, new Error('This photo is too large for the memory this browser allows. Try a smaller copy of it.'));
-      if (s.done) { const d = s.done; s.done = null; d(); }
-    }
-    for (const p of STATE.prints) if (p.pendingReq && p.engine === k) { p.pendingReq = 0; p.dirty = true; const d = p.resolveWait; p.resolveWait = null; if (d) d(); }
-    for (const [req, job] of pendingNeed) if (job.engine === k) pendingNeed.delete(req);
-    renderStrip(); setBusy();
+    if (s && s.shots && !s.file) failSource(s, new Error('Ran out of memory while combining the shots. Try two or three shots instead.'));
+    else if (s && (s.maxSide || MAX_SIDE) > RETRY_SIDE) { s.maxSide = RETRY_SIDE; s.retried = true; s.status = 'queued'; s.progress = ''; }
+    else if (s) failSource(s, new Error('This photo is too large for the memory this browser allows. Try a smaller copy of it.'));
     startEngine(k);
+    settle(old);
+    for (const p of STATE.prints) {
+      if (!p.pendingReq || p.engine !== k) continue;
+      p.crashes = (p.crashes || 0) + 1;
+      if (p.crashes > 1) failRender(p, 'It needs more memory than this browser allows.'); else { endRender(p); p.dirty = true; }
+    }
+    renderStrip(); setBusy();
   }
   // watchdog: an engine with work that has been silent for 4 minutes is taken to be hung and replaced
   setInterval(() => {
@@ -145,35 +199,36 @@
     } else if (m.t === 'crashed') {
       engineCrashed(k, m.message);
     } else if (m.t === 'fatal') {
-      showEmpty('The image engine failed to start', m.message);
+      cannotStart(m.message);
     } else if (m.t === 'merged') {
       const s = STATE.srcs.find((x) => x.id === m.id); if (!s) return;
       const c = document.createElement('canvas'); c.width = m.width; c.height = m.height;
       // the combined image becomes this photo's file, so retries and re-renders decode it like any other photo
       c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.buffer), m.width, m.height), 0, 0);
-      s.preview = shrink(c, 1400); s.w = m.width; s.h = m.height; s.mergeNotes = m.notes;
-      s.file = await new Promise((r) => c.toBlob(r, 'image/png'));
+      s.w = m.width; s.h = m.height;
+      const skipped = m.notes.filter((n) => /skipped|unreliable/.test(n)); if (skipped.length) toast(skipped.join(' '), 7000);
+      setPreview(s, await canvasBlob(shrink(c, 1400), 'image/jpeg', 0.9));
+      s.file = await canvasBlob(c, 'image/png');
     } else if (m.t === 'progress') {
       const s = STATE.srcs.find((x) => x.id === m.id); if (s && m.total > 1) { s.progress = `${m.done} of ${m.total}`; renderStrip(); }
     } else if (m.t === 'result') {
-      await onResult(m);
+      const e = engines[k];
+      try { await onResult(m); } finally { settle(e); }   // also when the photo was removed meanwhile
     } else if (m.t === 'rendered') {
       await onRendered(m);
     } else if (m.t === 'need-source') {
-      const s = STATE.srcs.find((x) => x.id === m.id); const job = pendingNeed.get(m.req);
-      if (!s || !job) return;
+      const s = STATE.srcs.find((x) => x.id === m.id), job = pendingNeed.get(m.req), p = STATE.prints.find((x) => x.pendingReq === m.req);
+      if (!s || !job || !p) return;
       // the engine does not hold the photo (evicted, or another engine took the edit): decode it again and resend
-      try { const d = await decode(s.file, s.maxSide || MAX_SIDE); job.msg.img = d.img; post(k, job.msg, [d.img.buffer]); }
-      catch (err) { failSource(s, err); }
+      try { const d = await decode(await fileOf(s), s.maxSide || MAX_SIDE); if (p.pendingReq === m.req) { job.msg.img = d.img; post(k, job.msg, [d.img.buffer]); } }
+      catch (err) { if (p.pendingReq === m.req) failRender(p, String(err.message || err)); }
     } else if (m.t === 'error') {
-      const s = STATE.srcs.find((x) => x.id === m.id);
-      const p = STATE.prints.find((x) => x.pendingReq === m.req && m.req);
       console.warn('engine error:', m.message);
-      // a failed re-render keeps the previous result; a photo that failed is marked as failed
       const plain = 'Something went wrong while cleaning this photo.';
-      if (p) { p.pendingReq = 0; const d = p.resolveWait; p.resolveWait = null; if (d) d(); setBusy(); toast(`Could not apply the change. ${plain}`); }
-      else if (s) failSource(s, new Error(plain));
-      else toast(plain);
+      if (m.req) { const p = STATE.prints.find((x) => x.pendingReq === m.req); if (p) failRender(p, plain); return; }
+      const s = STATE.srcs.find((x) => x.id === m.id);
+      if (s) failSource(s, new Error(plain));
+      settle(engines[k]);
     }
   }
 
@@ -186,19 +241,21 @@
       toast(all.some((f) => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) ? 'PDF scans cannot be opened here. Scan or save them as JPEG, PNG or TIFF.' : 'No photos found in that selection.');
       return;
     }
-    for (const f of list) STATE.srcs.push({ id: uid(), name: f.name || 'Pasted photo', file: f, status: 'queued', mode: 'auto', settings: { ...STATE.defaults }, checked: false });
+    addSources(list.map((f) => ({ name: f.name || 'Pasted photo', file: f })));
     const skipped = all.length - list.length;
     if (skipped) toast(`Skipped ${skipped === 1 ? 'one file that is' : `${skipped} files that are`} not a photo. PDF scans cannot be opened here; save them as JPEG, PNG or TIFF.`, 7000);
+  }
+  /** Adds photos {name, file} (or {name, inFolder}, or {name, shots}) to the queue; the sample print makes way. */
+  function addSources(list) {
+    const sample = STATE.srcs.find((s) => s.sample);
+    if (sample) removeSource(sample);
+    for (const x of list) STATE.srcs.push({ id: uid(), status: 'queued', mode: 'auto', settings: { ...STATE.defaults }, checked: false, ...x });
     renderStrip(); refreshEmpty(); pump();
   }
   /** Queues the built-in sample print, embedded in the page as base64. */
   function addSample() {
-    const b64 = document.getElementById('demo-src').textContent.trim();
-    if (!b64) { refreshEmpty(); return; }
-    const bin = atob(b64), u8 = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-    STATE.srcs.push({ id: uid(), name: 'Sample print', sample: true, file: new Blob([u8], { type: 'image/jpeg' }), status: 'queued', mode: 'auto', settings: { ...STATE.defaults }, checked: false });
-    renderStrip(); refreshEmpty(); pump();
+    if (CONFIG.sample === false) { refreshEmpty(); return; }
+    addSources([{ name: 'Sample print', sample: true, file: new Blob([blockBytes('demo-src')], { type: 'image/jpeg' }) }]);
   }
   /** Canvas scaled down to fit max px; the same canvas when it is already small enough. */
   function shrink(canvas, max) {
@@ -216,18 +273,23 @@
     if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
     return 'image';
   }
-  /** New canvas and 2D context; throws a readable error when the browser cannot allocate it. */
+  /** New canvas and 2D context; throws a readable error when the picture is tiny or the browser cannot allocate it. */
   function canvas2d(w, h) {
+    if (!(Math.min(w, h) >= MIN_SIDE)) throw new Error('This picture is too small to clean up.');
     const c = document.createElement('canvas'); c.width = w; c.height = h;
     const ctx = c.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Not enough memory to open this photo. Close other tabs and try again.');
     return [c, ctx];
   }
-  /** Pixels to send to an engine, plus a 1400 px preview for the crop view. */
-  function packDecoded(c, ctx) {
-    const w = c.width, h = c.height, data = ctx.getImageData(0, 0, w, h);
-    return { img: { width: w, height: h, buffer: data.data.buffer }, preview: shrink(c, 1400), w, h };
+  /** Pixels to send to an engine, plus a 1400 px preview (a JPEG Blob) for the crop view. */
+  async function packDecoded(c, ctx) {
+    const w = c.width, h = c.height, data = ctx.getImageData(0, 0, w, h), small = shrink(c, 1400);
+    if (small !== c) c.width = 0;                    // hands the canvas memory back now, not at some later clean-up
+    const preview = await canvasBlob(small, 'image/jpeg', 0.9); small.width = 0;
+    return { img: { width: w, height: h, buffer: data.data.buffer }, preview, w, h };
   }
+  // a photo's preview, and the address its album tile uses until the first result is there
+  function setPreview(s, blob) { if (s.previewUrl) URL.revokeObjectURL(s.previewUrl); s.preview = blob; s.previewUrl = URL.createObjectURL(blob); }
   /** Decodes a file to RGBA pixels at up to maxSide: the browser decodes JPEG, PNG, WebP, GIF, AVIF (and HEIC in
    *  Safari); UTIF.js decodes TIFF. Errors are written for the user. */
   async function decode(file, maxSide = MAX_SIDE) {
@@ -246,6 +308,7 @@
       const s = fitScale(img.naturalWidth, img.naturalHeight, maxSide);
       const w = Math.max(1, Math.round(img.naturalWidth * s)), h = Math.max(1, Math.round(img.naturalHeight * s));
       const [c, ctx] = canvas2d(w, h); ctx.imageSmoothingQuality = 'high';
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);   // transparent areas become paper white, not black
       ctx.drawImage(img, 0, 0, w, h); // drawImage applies EXIF orientation (CSS image-orientation: from-image)
       return packDecoded(c, ctx);
     } finally { URL.revokeObjectURL(url); }
@@ -314,103 +377,121 @@
       if (s) runOn(k, s);
     });
   }
-  /** Decodes photo s and has engine k process it; settles when the engine has answered or the photo failed. */
+  /** Decodes photo s (or the shots to combine) and has engine k process it; settles when the engine has answered or the
+   *  photo failed, then starts the next one. */
   async function runOn(k, s) {
-    const e = engines[k]; e.job = s.id; s.engine = k; s.status = 'working'; renderStrip(); setBusy();
+    const e = engines[k]; e.job = s.id; s.engine = k; s.status = 'working'; s.again = false; renderStrip(); setBusy();
     try {
-      const d = await decode(s.file, s.maxSide || MAX_SIDE);
-      s.preview = d.preview; s.w = d.w; s.h = d.h;
-      await new Promise((resolve) => {
-        s.done = resolve;
-        post(k, { t: 'process', id: s.id, img: d.img, mode: s.mode, settingsAll: s.settings, opts: opts() }, [d.img.buffer]);
-      });
-    } catch (err) { failSource(s, err); }
-    if (engines[k] === e) e.job = null;   // a crashed engine was replaced; the replacement starts free
+      let msg, buffers;
+      if (s.shots && !s.file) {
+        const imgs = []; for (const x of s.shots) imgs.push((await decode(await fileOf(x), MERGE_SIDE)).img);
+        msg = { t: 'merge', imgs }; buffers = imgs.map((d) => d.buffer);
+      } else {
+        const d = await decode(await fileOf(s), s.maxSide || MAX_SIDE);
+        setPreview(s, d.preview); s.w = d.w; s.h = d.h;
+        msg = { t: 'process', img: d.img }; buffers = [d.img.buffer];
+      }
+      // the photo may have been removed, or the engine replaced, while it was decoded
+      if (engines[k] === e && STATE.srcs.includes(s)) {
+        await new Promise((resolve) => { e.settle = resolve; post(k, { ...msg, id: s.id, mode: s.mode, settingsAll: s.settings, opts: opts() }, buffers); });
+      }
+    } catch (err) { if (STATE.srcs.includes(s)) failSource(s, err); }
+    e.job = null;
+    if (s.again && s.status === 'done') { s.status = 'queued'; renderStrip(); }   // asked for again while it was working
     setBusy(); pump();
   }
   // marks a photo as failed and tells the user why
-  function failSource(s, err) { s.status = 'error'; s.error = String(err.message || err); if (s.done) { s.done(); s.done = null; } renderStrip(); toast(`${s.name}: ${s.error}`, 7000); refreshEmpty(); }
+  function failSource(s, err) { s.status = 'error'; s.error = String(err.message || err); renderStrip(); toast(`${s.name}: ${s.error}`, 7000); refreshEmpty(); }
+  /** Finds the print in p's photo again, with p's settings (a new photo type, or "Detect the print again"). */
+  function reanalyse(p) {
+    const s = srcOf(p); dropSpots(p);
+    s.settings = { ...p.settings, rotate: p.count > 1 ? 0 : p.settings.rotate };   // a turn belongs to one print only
+    if (s.status === 'working') s.again = true; else s.status = 'queued';
+    renderStrip(); pump();
+  }
 
   // ---------------------------------------------------------------- results
   /** Builds a print record from one region of an engine result. For a picture-area crop, picture and outer keep both
    *  crops so "Crop to the picture" can switch between them without analysing again. */
   async function regionToPrint(r, base) {
     const region = { quad: r.quad, kind: r.kind, source: r.source, conf: r.conf, partial: r.partial, imageArea: r.imageArea, tilt: r.tilt };
-    const p = Object.assign(base, { region, picture: r.imageArea ? region : null, outer: r.imageArea && r.outer ? r.outer : null, info: r.info, w: r.w, h: r.h, fmt: STATE.fmt, dirty: false });
-    await absorb(p, r);
+    const p = Object.assign(base, { region, picture: r.imageArea ? region : null, outer: r.imageArea && r.outer ? r.outer : null, dirty: false });
+    await absorb(p, r, beforeKey(p));
     return p;
   }
-  /** Takes a rendered result into print p: the file, preview and before bitmaps (closing the old ones), the info, and
-   *  a small thumbnail for the strip. */
-  async function absorb(p, r) {
-    if (r.blob) p.blob = r.blob;
-    else if (r.raw) {
-      const c = document.createElement('canvas'); c.width = r.raw.width; c.height = r.raw.height;
-      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.raw.buffer), r.raw.width, r.raw.height), 0, 0);
-      p.blob = await new Promise((res) => c.toBlob(res, STATE.fmt === 'png' ? 'image/png' : 'image/jpeg', 0.92));
-    }
-    if (p.previewBmp && p.previewBmp.close) p.previewBmp.close();
-    p.previewBmp = r.preview;
-    if (!p.previewBmp) { try { p.previewBmp = await createImageBitmap(p.blob, { resizeWidth: Math.min(1600, r.w), resizeQuality: 'high' }); } catch (e) { p.previewBmp = await createImageBitmap(p.blob); } }
-    if (p.beforeBmp && p.beforeBmp.close) p.beforeBmp.close();
-    p.beforeBmp = r.before || null;
-    p.info = r.info; p.w = r.w; p.h = r.h; p.fmt = STATE.fmt;
-    const c = document.createElement('canvas'), s = Math.min(1, 264 / Math.max(p.previewBmp.width, p.previewBmp.height));
-    c.width = Math.max(1, Math.round(p.previewBmp.width * s)); c.height = Math.max(1, Math.round(p.previewBmp.height * s));
-    c.getContext('2d').drawImage(p.previewBmp, 0, 0, c.width, c.height);
-    if (p.thumb) URL.revokeObjectURL(p.thumb);
-    p.thumb = URL.createObjectURL(await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.8)));
+  // everything the "before" picture depends on; while it stays the same, edits do not render that picture again
+  const beforeKey = (p) => JSON.stringify([p.region.quad, p.region.kind, p.region.imageArea, p.settings.trimBorder, p.settings.negative, p.settings.rotate]);
+  // raw pixels from an engine without OffscreenCanvas (see encode in worker.js) -> canvas
+  function rawCanvas(r) {
+    const c = document.createElement('canvas'); c.width = r.width; c.height = r.height;
+    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.buffer), r.width, r.height), 0, 0);
+    return c;
   }
-  /** A photo was processed: its old prints are replaced by the new ones in the same place, keeping the selection. */
+  /** Takes a rendered result into print p: the file, the screen-sized copy, the before picture (when the engine made a
+   *  new one, for key), the thumbnail and the info. */
+  async function absorb(p, r, key) {
+    let { blob, preview, thumb, before } = r;
+    if (!(blob instanceof Blob)) {
+      const c = rawCanvas(blob); blob = await canvasBlob(c, STATE.fmt === 'png' ? 'image/png' : 'image/jpeg', QUALITY);
+      preview = await canvasBlob(shrink(c, PREVIEW), 'image/jpeg', 0.92); thumb = await canvasBlob(shrink(c, 264), 'image/jpeg', 0.8);
+    }
+    if (before && !(before instanceof Blob)) before = await canvasBlob(rawCanvas(before), 'image/jpeg', 0.92);
+    if (before || p.beforeKey !== key) { p.before = before; p.beforeKey = key; }
+    if (p.thumb) URL.revokeObjectURL(p.thumb);
+    Object.assign(p, { blob, preview, thumb: URL.createObjectURL(thumb), info: r.info, w: r.w, h: r.h, fmt: blob.type === 'image/png' ? 'png' : 'jpeg', saved: false });
+  }
+  /** A photo was processed: its old prints are replaced by the new ones, keeping the selection. */
   async function onResult(m) {
     const s = STATE.srcs.find((x) => x.id === m.id); if (!s) return;
-    const old = STATE.prints.filter((p) => p.srcId === s.id);
-    const wasSel = old.some((p) => p.id === STATE.sel);
-    old.forEach(freePrint);
-    STATE.prints = STATE.prints.filter((p) => p.srcId !== s.id);
-    const insertAt = STATE.prints.length;
     const fresh = [];
     for (let k = 0; k < m.regions.length; k++) {
       fresh.push(await regionToPrint(m.regions[k], { id: uid(), srcId: s.id, index: k, count: m.regions.length, settings: { ...s.settings }, notes: m.notes, scene: m.scene, shown: false }));
     }
-    STATE.prints.splice(insertAt, 0, ...fresh);
+    if (!STATE.srcs.includes(s)) { fresh.forEach(freePrint); return; }   // removed while the pictures were unpacked
+    const old = STATE.prints.filter((p) => p.srcId === s.id), was = old.find((p) => p.id === STATE.sel);
+    // a setting changed while the photo was being analysed again is kept, and rendered next
+    if (was && JSON.stringify(was.settings) !== JSON.stringify(s.settings)) for (const p of fresh) { p.settings = { ...was.settings, spots: [] }; p.dirty = true; }
+    old.forEach(freePrint);
+    // prints stay in the order of their photos, whichever engine finishes first
+    STATE.prints = STATE.srcs.flatMap((x) => (x === s ? fresh : STATE.prints.filter((p) => p.srcId === x.id)));
     s.status = 'done'; s.progress = '';
-    if (!STATE.sel || wasSel || !cur()) STATE.sel = fresh[0] ? fresh[0].id : STATE.sel;
-    if (s.done) { s.done(); s.done = null; }
-    renderStrip(); select(STATE.sel);
+    if (was || !cur()) STATE.sel = fresh[0] ? fresh[0].id : STATE.sel;
+    select(STATE.sel);
   }
-  // releases a print's bitmaps and thumbnail URL
-  function freePrint(p) { if (p.thumb) URL.revokeObjectURL(p.thumb); for (const k of ['previewBmp', 'beforeBmp']) if (p[k] && p[k].close) p[k].close(); }
+  // a print is going away: free its thumbnail and let anyone waiting for its render go on
+  function freePrint(p) { if (p.thumb) URL.revokeObjectURL(p.thumb); clearTimeout(timers.get(p.id)); timers.delete(p.id); endRender(p); }
 
   // ---------------------------------------------------------------- re-rendering after edits
   // edits are debounced per print, so a burst of slider moves becomes one render
   const timers = new Map();
-  function schedule(p, delay = 320) { clearTimeout(timers.get(p.id)); timers.set(p.id, setTimeout(() => renderPrint(p), delay)); }
+  function schedule(p, delay = 320) { clearTimeout(timers.get(p.id)); timers.set(p.id, setTimeout(() => { timers.delete(p.id); renderPrint(p); }, delay)); }
   /** Re-renders print p with its current region and settings. At most one render per print is in flight; a change made
    *  meanwhile sets p.again and runs next. Returns a promise that settles when the print is up to date. */
   function renderPrint(p) {
-    if (!p) return Promise.resolve();
+    if (!p || !STATE.prints.includes(p)) return Promise.resolve();   // none, or removed meanwhile
     if (p.pendingReq) { p.again = true; return p.waiting || Promise.resolve(); }
     const s = srcOf(p), k = engineFor(s);
     if (k < 0) { p.dirty = true; return Promise.resolve(); }       // re-rendered when an engine is ready
     s.engine = k; p.engine = k;
     const req = ++STATE.req; p.pendingReq = req; p.again = false;
-    const msg = { t: 'render', id: p.srcId, req, index: p.index, region: p.region, settings: p.settings, opts: opts() };
-    pendingNeed.set(req, { msg, engine: k });
+    const key = beforeKey(p);
+    const msg = { t: 'render', id: p.srcId, req, index: p.index, region: p.region, settings: p.settings, opts: { ...opts(), before: key !== p.beforeKey } };
+    pendingNeed.set(req, { msg, engine: k, key });
     p.waiting = new Promise((res) => { p.resolveWait = res; });
     post(k, msg);
     setBusy();
     return p.waiting;
   }
-  /** An engine finished a re-render. */
+  /** An engine finished a re-render. The app's own region and settings stay as they are: they may have changed since. */
   async function onRendered(m) {
-    pendingNeed.delete(m.req);
     const p = STATE.prints.find((x) => x.pendingReq === m.req); if (!p) return;
-    await absorb(p, m.region);
-    p.dirty = false; p.pendingReq = 0; p.fmt = STATE.fmt;   // the app's region stays authoritative (it may have changed meanwhile)
-    const done = p.resolveWait; p.resolveWait = null;
-    // a change made while this render ran is applied next; whoever was waiting waits for that one too
-    if (p.again) { const next = renderPrint(p); if (done) next.then(done); } else if (done) done();
+    await absorb(p, m.region, pendingNeed.get(m.req).key);
+    if (p.pendingReq !== m.req) { URL.revokeObjectURL(p.thumb); return; }   // removed while the pictures were unpacked
+    p.dirty = false; p.crashes = 0;
+    if (p.again) {   // a change made while this render ran is applied next; whoever was waiting waits for that one too
+      const done = p.resolveWait; p.resolveWait = null; endRender(p);
+      const next = renderPrint(p); if (done) next.then(done);
+    } else endRender(p);
     setBusy(); renderStrip();
     if (p.id === STATE.sel) { draw(); describe(p); }
   }
@@ -439,7 +520,7 @@
         if (p && p.thumb) {
           const im = document.createElement('img'); im.alt = ''; im.onload = () => placeThumbCorners(b, im); im.src = p.thumb; b.append(im);
           b.onclick = () => select(p.id);
-        } else if (s.preview) { const im = document.createElement('img'); im.src = s.preview.toDataURL('image/jpeg', 0.6); im.alt = ''; im.style.opacity = '.55'; b.append(im); }
+        } else if (s.previewUrl) { const im = document.createElement('img'); im.src = s.previewUrl; im.alt = ''; im.style.opacity = '.55'; b.append(im); }
         if (s.status === 'error') { b.title = s.error || ''; b.onclick = () => toast(`${s.name}: ${s.error}`, 7000); }
         const name = document.createElement('span'); name.className = 'name';
         name.textContent = s.sample ? 'Sample print' : baseName(s.name) + (p && p.count > 1 ? ` (${p.index + 1})` : '');
@@ -463,6 +544,7 @@
     el.albumTitle.textContent = count ? `Your photos (${STATE.prints.length || count})` : 'Your photos';
     el.dlAll.disabled = !STATE.prints.length || STATE.srcs.some((x) => x.status === 'working' || x.status === 'queued');
     el.dlAll.textContent = STATE.prints.length > 1 ? `Download all ${STATE.prints.length}` : 'Download all';
+    el.folderSaveAll.disabled = el.dlAll.disabled;
     updateMerge();
   }
   /** Places four photo corners round a thumbnail once its size is known. */
@@ -481,28 +563,28 @@
     el.mergeCount.textContent = n > 5 ? 'Choose up to five shots of the same print' : `${n} shots of the same print selected`;
     $('#mergeBtn').disabled = n < 2 || n > 5;
   }
-  /** Removes a photo, its prints and any copy an engine holds. */
+  /** Removes a photo, its prints and any copy an engine holds. An engine that is working on it finishes first. */
   function removeSource(s) {
+    if (s.previewUrl) URL.revokeObjectURL(s.previewUrl);
     STATE.prints.filter((p) => p.srcId === s.id).forEach(freePrint);
     STATE.prints = STATE.prints.filter((p) => p.srcId !== s.id);
     STATE.srcs = STATE.srcs.filter((x) => x !== s);
-    engines.forEach((e, k) => { if (e) post(k, { t: 'drop', id: s.id }); });   // any engine may still hold a copy
+    engines.forEach((e, k) => { if (e.ready) post(k, { t: 'drop', id: s.id }); });   // any engine may still hold a copy
     if (!cur()) STATE.sel = STATE.prints[0] ? STATE.prints[0].id : null;
-    renderStrip(); select(STATE.sel);
+    select(STATE.sel);
   }
 
   // ---------------------------------------------------------------- selection, panel and notes
-  /** Selects a print: the panel shows its settings, and a pending edit is rendered. */
+  /** Selects a print: the panel shows its settings (the defaults when there is none), and a pending edit is rendered. */
   function select(id) {
     STATE.sel = id; const p = cur();
     renderStrip(); refreshEmpty();
-    if (!p) { el.caption.textContent = ''; el.notes.textContent = ''; el.steps.textContent = ''; el.dl.disabled = true; draw(); return; }
-    const s = srcOf(p);
-    el.mode.value = s.mode; el.mono.value = ['auto', 'mono', 'color'].includes(p.settings.mono) ? p.settings.mono : 'auto';
-    el.trim.checked = !!p.settings.trimBorder; el.tone.checked = p.settings.tone > 0;
-    el.neg.value = ['color', 'bw'].includes(p.settings.negative) ? p.settings.negative : 'off';
-    for (const [k] of SLIDERS) { const inp = document.getElementById(`s-${k}`); inp.value = Math.round((p.settings[k] || 0) * 100); document.getElementById(`o-${k}`).textContent = inp.value; }
-    el.dl.disabled = false;
+    el.dl.disabled = el.folderSave.disabled = el.rotate.disabled = !p;
+    const set = p ? p.settings : STATE.defaults;
+    el.mode.value = p ? srcOf(p).mode : 'auto'; el.mono.value = set.mono; el.neg.value = set.negative;
+    el.trim.checked = set.trimBorder; el.tone.checked = set.tone > 0;
+    for (const [k] of SLIDERS) { const inp = document.getElementById(`s-${k}`); inp.value = Math.round((set[k] || 0) * 100); document.getElementById(`o-${k}`).textContent = inp.value; }
+    if (!p) { el.caption.textContent = ''; el.notes.textContent = ''; el.steps.textContent = ''; draw(); return; }
     if (p.dirty) renderPrint(p);
     describe(p); draw();
   }
@@ -510,31 +592,38 @@
   function describe(p) {
     const s = srcOf(p), i = p.info || {};
     el.caption.textContent = s.sample ? 'Sample print' : baseName(s.name) + (p.count > 1 ? `, print ${p.index + 1} of ${p.count}` : '');
-    const lines = [];
-    const st = new Set(i.steps || []);
-    if (p.region.imageArea) lines.push(`Cropped to the picture, removing the paper border and album page${Math.abs(p.region.tilt || 0) >= 0.3 ? ` and straightening it by ${Math.abs(p.region.tilt).toFixed(1)} degrees` : ''}`);
-    else if (p.region.source === 'trim') lines.push('Trimmed the album page from the edges (the print runs off the photo, so it was not squared up)');
-    else if (st.has('rectify') && p.region.kind === 'scan') lines.push(`Cut out and straightened from the scan${p.count > 1 ? ` (${p.count} prints found)` : ''}`);
-    else if (st.has('rectify') && p.region.source !== 'full') lines.push('Found the print, squared up the angle and cropped away the background');
-    if (st.has('negative')) lines.push(`Turned the ${i.negative && i.negative.kind === 'bw' ? 'black-and-white' : 'colour'} negative into a positive${st.has('rebate') ? ' and cut off the unexposed film edge' : ''}`);
-    if ([...st].some((x) => x.startsWith('flatten'))) lines.push('Evened out the lighting across the print');
-    if (st.has('descreen') && i.halftone) lines.push(`Removed the newspaper dot pattern (dots ${i.halftone.period.toFixed(1)} pixels apart)`);
-    if (st.has('glare') && i.glare) lines.push('Repaired small glare spots');
+    // lines: everything worth telling; fixes: how many of them changed the picture
+    const lines = [], st = new Set(i.steps || []), set = p.settings; let fixes = 0;
+    const did = (t) => { lines.push(t); fixes++; };
+    if (p.region.imageArea) did(`Cropped to the picture, removing the paper border and album page${Math.abs(p.region.tilt || 0) >= 0.3 ? ` and straightening it by ${Math.abs(p.region.tilt).toFixed(1)} degrees` : ''}`);
+    else if (p.region.source === 'trim') did('Trimmed the album page from the edges (the print runs off the photo, so it was not squared up)');
+    else if (st.has('rectify') && p.region.kind === 'scan') did(`Cut out and straightened from the scan${p.count > 1 ? ` (${p.count} prints found)` : ''}`);
+    else if (st.has('rectify') && p.region.source !== 'full') did('Found the print, squared up the angle and cropped away the background');
+    if (st.has('rotate')) did('Turned the picture');
+    if (st.has('negative')) did(`Turned the ${i.negative && i.negative.kind === 'bw' ? 'black-and-white' : 'colour'} negative into a positive${st.has('rebate') ? ' and cut off the unexposed film edge' : ''}`);
+    if ([...st].some((x) => x.startsWith('flatten'))) did('Evened out the lighting across the print');
+    if (st.has('descreen') && i.halftone) did(`Removed the newspaper dot pattern (dots ${i.halftone.period.toFixed(1)} pixels apart)`);
+    if (st.has('glare') && i.glare) did('Repaired small glare spots');
     const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-    if (i.dust && i.dust.pixels) lines.push(`Removed ${pl(i.dust.specks, 'dust speck', 'dust specks')}${i.dust.scratches ? ` and ${pl(i.dust.scratches, 'scratch', 'scratches')}` : ''}`);
+    if (i.dust && i.dust.pixels) {
+      const parts = [i.dust.specks && pl(i.dust.specks, 'dust speck', 'dust specks'), i.dust.scratches && pl(i.dust.scratches, 'scratch', 'scratches')].filter(Boolean);
+      did(`Removed ${parts.join(' and ')}`);
+    }
     if (i.color && i.color.mono && st.has('negative')) lines.push('Kept the black-and-white picture neutral grey');
-    else if (i.color && i.color.mono) lines.push(i.color.toned ? 'Black-and-white print: removed stains and colour blotches, then put back the print\'s own warm tone' : i.color.neutral ? 'Black-and-white print: removed the yellow or sepia cast' : 'Black-and-white print: kept its tone');
-    else if (i.color && i.color.evidence && i.color.evidence.E > 0.15) lines.push('Rebalanced colours that had faded unevenly');
-    else if (i.color && !i.color.mono) lines.push('No uneven fading found, so colours were left as they were');
-    lines.push('Restored the range from black to white and the local contrast');
-    if (st.has('trim-border')) lines.push('Trimmed the white border');
-    if (st.has('spots') && i.spots) lines.push(`Removed ${pl(i.spots, 'mark', 'marks')} you pointed out`);
+    else if (i.color && i.color.mono && i.color.neutral) did(i.color.toned ? 'Black-and-white print: removed stains and colour blotches, then put back the print\'s own warm tone' : 'Black-and-white print: removed the yellow or sepia cast');
+    else if (i.color && i.color.mono) lines.push('Black-and-white print: kept its tone');
+    else if (i.color && set.color > 0 && i.color.evidence && i.color.evidence.E > 0.15) did('Rebalanced colours that had faded unevenly');
+    else if (i.color && set.color > 0) lines.push('No uneven fading found, so colours were left as they were');
+    if (set.fade > 0) did(`Restored the range from black to white${set.contrast > 0 ? ' and the local contrast' : ''}`);
+    else if (set.contrast > 0) did('Restored the local contrast');
+    if (st.has('trim-border')) did('Trimmed the white border');
+    if (st.has('spots') && i.spots) did(`Removed ${pl(i.spots, 'mark', 'marks')} you pointed out`);
     if (s.retried) lines.push('Cleaned at a smaller size: the full-size photo needed more memory than this browser allows');
     el.steps.textContent = '';
     for (const t of lines) { const li = document.createElement('li'); li.textContent = t; el.steps.append(li); }
     const extra = (p.notes || []).filter((n) => !/trimmed the visible album/i.test(n) && !(/colour negative/i.test(n) && p.settings.negative && p.settings.negative !== 'off'));
     const sampleNote = s.sample ? 'Sample: a synthetic yellowed print photographed on an album page, made from a public-domain test image. Add your own photos to replace it. ' : '';
-    el.notes.textContent = sampleNote + (extra.length ? extra.join(' ') : `${lines.length} fixes applied. Compare before and after, or open Fine-tune this photo.`);
+    el.notes.textContent = sampleNote + (extra.length ? extra.join(' ') : `${pl(fixes, 'fix', 'fixes')} applied. Compare before and after, or open Fine-tune this photo.`);
   }
   /** Builds the fine-tune sliders; moving one updates the selected print and schedules a render. */
   function buildSliders() {
@@ -561,6 +650,7 @@
   function showEmpty(title, text) { el.emptyTitle.textContent = title; el.emptyText.textContent = text; el.empty.hidden = false; el.mount.hidden = true; }
   /** Picks the message for an empty stage (loading, cleaning up or add photos), or shows the photo. */
   function refreshEmpty() {
+    if (startError) { showEmpty('The image engine failed to start', startError); return; }
     if (!anyReady()) { showEmpty('Loading the image engine', 'This takes a few seconds the first time.'); return; }
     if (cur()) { el.empty.hidden = true; el.mount.hidden = false; return; }
     if (STATE.srcs.some((s) => s.status === 'working' || s.status === 'queued')) showEmpty('Cleaning up your photo', 'Finding the print, squaring it up, and restoring tones.');
@@ -571,6 +661,21 @@
     const r = el.well.getBoundingClientRect(), pad = r.width < 520 ? 16 : 30;
     const s = Math.min((r.width - 2 * pad) / w, (r.height - 2 * pad) / h, 2);
     return { cw: Math.max(10, Math.floor(w * s)), ch: Math.max(10, Math.floor(h * s)), s };
+  }
+  // Decoded pictures for drawing, most recently used last. Everything else in the album stays compressed.
+  const decoded = new Map(), DECODED_MAX = 6;
+  /** Blob -> ImageBitmap when it is decoded already; otherwise null, and draw() runs again once it is. */
+  function bitmap(blob) {
+    if (!blob) return null;
+    const hit = decoded.get(blob);
+    if (hit !== undefined) { decoded.delete(blob); decoded.set(blob, hit); return hit; }
+    decoded.set(blob, null);                       // being decoded
+    createImageBitmap(blob).then((b) => {
+      decoded.set(blob, b);
+      for (const [k, v] of decoded) { if (decoded.size <= DECODED_MAX) break; if (v && k !== blob) { v.close(); decoded.delete(k); } }
+      draw();
+    }, () => decoded.delete(blob));
+    return null;
   }
   /** Draws the selected print in the current view: the result; before and after with a divider; the original photo
    *  with the crop corners; or the result with the spot marks. */
@@ -584,12 +689,13 @@
     if (!p) return;
     const s = srcOf(p), dpr = Math.min(2, window.devicePixelRatio || 1);
     const crop = STATE.view === 'crop' && s.preview;
-    const src = crop ? s.preview : p.previewBmp; if (!src) return;
+    const src = bitmap(crop ? s.preview : p.preview); if (!src) return;   // the last picture stays until this one is decoded
+    const before = STATE.view === 'compare' ? bitmap(p.before) : null;
     const { cw, ch } = fitTo(src.width, src.height);
     c.style.width = `${cw}px`; c.style.height = `${ch}px`; c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.imageSmoothingQuality = 'high';
     el.mount.classList.toggle('bare', !!crop);
-    STATE.layout = { cw, ch, crop: !!crop, ps: crop ? s.preview.width / s.w : 1, dpr };
+    STATE.layout = { cw, ch, crop: !!crop, ps: crop ? src.width / s.w : 1, dpr, id: p.id };
     ctx.drawImage(src, 0, 0, cw, ch);
     // a result shown for the first time plays the short "developing" animation (not with reduced motion)
     if (!crop && !p.shown && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -597,9 +703,9 @@
     }
     p.shown = true;
     // compare: the before picture left of the divider, with a round handle and labels
-    if (STATE.view === 'compare' && p.beforeBmp) {
+    if (before) {
       const x = Math.round(STATE.split * cw);
-      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, x, ch); ctx.clip(); ctx.drawImage(p.beforeBmp, 0, 0, cw, ch); ctx.restore();
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, x, ch); ctx.clip(); ctx.drawImage(before, 0, 0, cw, ch); ctx.restore();
       ctx.fillStyle = '#e9e0ca'; ctx.fillRect(x - 1, 0, 2, ch);
       ctx.beginPath(); ctx.arc(x, ch / 2, 13, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#262320'; ctx.font = '600 12px "Hanken Grotesk", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('< >', x, ch / 2 + 0.5);
@@ -640,7 +746,7 @@
   function pointerPos(e) { const r = el.canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
   // pointer down: move the compare divider, add a spot mark, or pick up the nearest crop corner
   el.canvas.addEventListener('pointerdown', (e) => {
-    const p = cur(); if (!p || !STATE.layout) return;
+    const p = cur(); if (!p || !STATE.layout || STATE.layout.id !== p.id) return;
     const [x, y] = pointerPos(e);
     if (STATE.view === 'compare') { STATE.drag = { type: 'split' }; STATE.split = Math.min(1, Math.max(0, x / STATE.layout.cw)); draw(); }
     else if (STATE.view === 'spots' && !STATE.layout.crop) {
@@ -674,10 +780,9 @@
   const endDrag = () => {
     const p = cur();
     if (p && STATE.drag && STATE.drag.type === 'corner' && STATE.drag.moved) {
-      const s = srcOf(p);
       p.region = { ...p.region, kind: p.scene === 'flatbed' ? 'scan' : 'phone', source: 'manual', partial: false, imageArea: false };
       p.picture = null; p.outer = null;   // a hand-set crop is kept; the border option then trims inside it
-      dropSpots(p); void s; renderPrint(p);
+      dropSpots(p); renderPrint(p);
     }
     STATE.drag = null;
   };
@@ -708,14 +813,20 @@
   }));
   // "Use the whole photo" and "Detect the print again"
   $('#cropWhole').onclick = () => { const p = cur(); if (!p) return; const s = srcOf(p); p.region = { quad: [[0, 0], [s.w, 0], [s.w, s.h], [0, s.h]], kind: 'full', source: 'full', partial: false, conf: 0 }; p.picture = null; p.outer = null; dropSpots(p); renderPrint(p); draw(); };
-  $('#cropAuto').onclick = () => { const p = cur(); if (!p) return; const s = srcOf(p); dropSpots(p); s.status = 'queued'; s.settings = { ...p.settings }; renderStrip(); pump(); };
+  $('#cropAuto').onclick = () => { const p = cur(); if (p) reanalyse(p); };
+  // Rotate: a quarter turn clockwise; spot marks turn with the picture
+  el.rotate.onclick = () => {
+    const p = cur(); if (!p) return;
+    p.settings.rotate = ((p.settings.rotate || 0) + 1) % 4;
+    if (p.settings.spots) p.settings.spots = p.settings.spots.map(([x, y, r]) => [+(1 - y).toFixed(5), x, r]);
+    schedule(p, 150);
+  };
   // redraw when the stage changes size
   new ResizeObserver(() => draw()).observe(el.well);
-  window.addEventListener('resize', () => renderStrip());
 
   // ---------------------------------------------------------------- panel controls
   // "What is this photo?": the photo is analysed again in the chosen mode
-  el.mode.onchange = () => { const p = cur(); if (!p) return; const s = srcOf(p); dropSpots(p); s.mode = el.mode.value; s.settings = { ...p.settings }; s.status = 'queued'; renderStrip(); pump(); };
+  el.mode.onchange = () => { const p = cur(); if (!p) return; srcOf(p).mode = el.mode.value; reanalyse(p); };
   // colour, film negative, crop and tone settings re-render the selected print straight away
   el.mono.onchange = () => { const p = cur(); if (!p) return; p.settings.mono = el.mono.value; schedule(p, 0); };
   el.neg.onchange = () => { const p = cur(); if (!p) return; p.settings.negative = el.neg.value; schedule(p, 0); };
@@ -727,22 +838,21 @@
   // the tone box remembers the slider level, so ticking it again restores that level
   el.tone.onchange = () => {
     const p = cur(); if (!p) return;
-    p.settings.tone = el.tone.checked ? (p.settings.toneLevel || DEF.tone) : 0;
-    if (!el.tone.checked && p.settings.tone > 0) p.settings.toneLevel = p.settings.tone;
+    p.settings.tone = el.tone.checked ? (p.settings.toneLevel || BASE.tone || DEF.tone) : 0;
     const inp = document.getElementById('s-tone'); inp.value = Math.round(p.settings.tone * 100); document.getElementById('o-tone').textContent = inp.value;
     schedule(p, 0);
   };
   // "Use these settings for every photo": saved as defaults; other prints update when opened or downloaded
   $('#applyAll').onclick = () => {
     const p = cur(); if (!p) return;
-    const { spots, ...shared } = p.settings; void spots;          // spot marks belong to their own photo
+    const shared = cleanSettings(p.settings, BASE);       // spot marks and turns belong to their own photo
     STATE.defaults = { ...shared }; savePrefs();
-    for (const q of STATE.prints) if (q !== p) { q.settings = { ...shared, spots: q.settings.spots || [] }; q.dirty = true; }
-    for (const s of STATE.srcs) s.settings = { ...shared };
+    for (const q of STATE.prints) if (q !== p) { q.settings = { ...shared, spots: q.settings.spots || [], rotate: q.settings.rotate || 0 }; q.dirty = true; }
+    for (const s of STATE.srcs) s.settings = { ...shared, rotate: s.settings.rotate || 0 };
     toast('Settings saved. Other photos update when you open or download them.');
   };
-  // Reset: default settings and the automatic picture crop
-  $('#reset').onclick = () => { const p = cur(); if (!p) return; p.settings = { ...DEF }; if (p.picture) p.region = { ...p.picture }; select(p.id); schedule(p, 0); };
+  // Reset: default settings and the automatic picture crop (a turned picture stays turned)
+  $('#reset').onclick = () => { const p = cur(); if (!p) return; p.settings = { ...BASE, rotate: p.settings.rotate || 0 }; if (p.picture) p.region = { ...p.picture }; select(p.id); schedule(p, 0); };
   // file type: prints are encoded again on download
   el.fmt.onchange = () => { STATE.fmt = el.fmt.value; savePrefs(); for (const p of STATE.prints) if (p.fmt !== STATE.fmt) p.dirty = true; };
 
@@ -761,30 +871,55 @@
       }
     }
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename;
-    document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     return true;
   }
   // file names: <photo>[-n]-fixed.jpg (or .png)
-  const ext = () => (STATE.fmt === 'png' ? 'png' : 'jpg');
-  function fileName(p) { const s = srcOf(p); return `${s.sample ? 'sample-print' : baseName(s.name)}${p.count > 1 ? `-${p.index + 1}` : ''}-fixed.${ext()}`; }
-  // brings a print's file up to date (settings and file type) before it is saved
-  async function ensure(p) { if (p.dirty || p.fmt !== STATE.fmt || p.pendingReq) { p.dirty = true; await renderPrint(p); } }
+  function fileName(p) { const s = srcOf(p); return `${s.sample ? 'sample-print' : baseName(s.name)}${p.count > 1 ? `-${p.index + 1}` : ''}-fixed.${p.fmt === 'png' ? 'png' : 'jpg'}`; }
+  /** Brings a print's file up to date (settings and file type) before it is saved, waiting for an engine that is being
+   *  replaced; a render that keeps failing leaves the last good result. */
+  async function ensure(p) {
+    if (timers.has(p.id)) { clearTimeout(timers.get(p.id)); timers.delete(p.id); p.dirty = true; }     // an edit not rendered yet
+    for (let k = 0; k < 3 && (p.dirty || p.fmt !== STATE.fmt || p.pendingReq); k++) {
+      while (!anyReady() && !startError) await new Promise((r) => setTimeout(r, 200));
+      p.dirty = true; await renderPrint(p);
+    }
+  }
+  /** Runs a save from a button: the button is off meanwhile, and an error becomes a message. */
+  async function saving(button, work) {
+    button.disabled = true;
+    try { await work(); } catch (err) { toast(String((err && err.message) || err), 7000); } finally { renderStrip(); select(STATE.sel); }
+  }
+  /** Brings every print up to date (one lane per ready engine), showing progress on the button; returns the prints. */
+  async function prepareAll(button) {
+    const list = STATE.prints.slice(); let next = 0, done = 0;
+    const show = () => { button.textContent = `Preparing ${Math.min(list.length, done + 1)} of ${list.length}`; };
+    const lane = async () => { while (next < list.length) { await ensure(list[next++]); done++; show(); } };
+    show();
+    await Promise.all(Array.from({ length: Math.max(1, engines.filter((e) => e && e.ready).length) }, lane));
+    return list.filter((p) => STATE.prints.includes(p));       // some may have been removed meanwhile
+  }
   // Download this photo
-  el.dl.onclick = async () => { const p = cur(); if (!p) return; el.dl.disabled = true; try { await ensure(p); await save(p.blob, fileName(p)); } finally { el.dl.disabled = false; } };
-  // Download all: brings every print up to date (one lane per ready engine), then saves one file or a zip
-  el.dlAll.onclick = async () => {
-    if (!STATE.prints.length) return;
-    el.dlAll.disabled = true;
-    try {
-      const list = STATE.prints.slice(); let next = 0, done = 0;
-      el.dlAll.textContent = `Preparing 1 of ${list.length}`;
-      const lane = async () => { while (next < list.length) { const p = list[next++]; await ensure(p); el.dlAll.textContent = `Preparing ${Math.min(list.length, ++done + 1)} of ${list.length}`; } };
-      await Promise.all(Array.from({ length: Math.max(1, engines.filter((e) => e && e.ready).length) }, lane));
-      if (STATE.prints.length === 1) { await save(STATE.prints[0].blob, fileName(STATE.prints[0])); return; }
-      const used = new Set(), files = STATE.prints.map((p) => { let n = fileName(p), k = 2; while (used.has(n)) n = n.replace(/(\.\w+)$/, `-${k++}$1`); used.add(n); return { name: n, blob: p.blob }; });
-      await save(await zip(files), 'fixed-photos.zip');
-    } finally { renderStrip(); }
-  };
+  el.dl.onclick = () => { const p = cur(); if (p) saving(el.dl, async () => { await ensure(p); if (STATE.prints.includes(p) && await save(p.blob, fileName(p))) p.saved = true; }); };
+  // Download all: one file, or a zip (several when they would pass the 4 GiB a plain zip can hold)
+  const ZIP_MAX = 3.5e9;
+  el.dlAll.onclick = () => saving(el.dlAll, async () => {
+    const list = await prepareAll(el.dlAll);
+    if (!list.length) return;
+    if (list.length === 1) { if (await save(list[0].blob, fileName(list[0]))) list[0].saved = true; return; }
+    // names must differ by more than upper and lower case, or unzipping on Windows and macOS overwrites files
+    const used = new Set(), packs = [[]]; let size = 0;
+    for (const p of list) {
+      const n = fileName(p), dot = n.lastIndexOf('.'); let name = n;
+      for (let k = 2; used.has(name.toLowerCase()); k++) name = `${n.slice(0, dot)}-${k}${n.slice(dot)}`;
+      used.add(name.toLowerCase());
+      if (size + p.blob.size > ZIP_MAX) { packs.push([]); size = 0; }
+      size += p.blob.size; packs[packs.length - 1].push({ name, blob: p.blob, p });
+    }
+    for (const [k, files] of packs.entries()) {
+      if (await save(await zip(files), packs.length > 1 ? `fixed-photos-${k + 1}.zip` : 'fixed-photos.zip')) for (const f of files) f.p.saved = true;
+    }
+  });
   // CRC-32 (the zip checksum), table-driven
   const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
   function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
@@ -794,16 +929,17 @@
     const parts = [], central = [], enc = new TextEncoder(); let offset = 0;
     const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff, dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
     for (const f of files) {
-      const data = new Uint8Array(await f.blob.arrayBuffer()), name = enc.encode(f.name), crc = crc32(data);
+      // each file is read once for its checksum; the zip itself refers to the Blobs, so they are never all in memory
+      const name = enc.encode(f.name), crc = crc32(new Uint8Array(await f.blob.arrayBuffer())), length = f.blob.size;
       const h = new DataView(new ArrayBuffer(30));
       h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true); h.setUint16(10, dt, true); h.setUint16(12, dd, true);
-      h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
-      parts.push(h.buffer, name, data);
+      h.setUint32(14, crc, true); h.setUint32(18, length, true); h.setUint32(22, length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+      parts.push(h.buffer, name, f.blob);
       const c = new DataView(new ArrayBuffer(46));
       c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true); c.setUint16(12, dt, true); c.setUint16(14, dd, true);
-      c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+      c.setUint32(16, crc, true); c.setUint32(20, length, true); c.setUint32(24, length, true); c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
       central.push(c.buffer, name);
-      offset += 30 + name.length + data.length;
+      offset += 30 + name.length + length;
     }
     const csize = central.reduce((a, b) => a + (b.byteLength !== undefined ? b.byteLength : b.length), 0);
     const e = new DataView(new ArrayBuffer(22));
@@ -811,26 +947,50 @@
     return new Blob([...parts, ...central, e.buffer], { type: 'application/zip' });
   }
 
+  // ---------------------------------------------------------------- the server's photo folder (optional)
+  // When the page comes from the Fixer server with storage on (see server.mjs), photos can be added from its folder and
+  // results saved into its "fixed" subfolder. Without it these buttons stay hidden and nothing leaves the page.
+  async function api(path, init) {
+    let r; try { r = await fetch(`api/${path}`, init); } catch (e) { throw new Error('The Fixer server could not be reached.'); }
+    if (!r.ok) throw new Error((await r.text()).slice(0, 200) || `The server answered ${r.status}.`);
+    return r;
+  }
+  // a photo's file; photos in the folder are fetched when their turn comes, not all at once
+  const fileOf = async (s) => s.file || new File([await (await api(`photos/${encodeURIComponent(s.inFolder)}`)).blob()], s.name);
+  const toFolder = async (p) => { await api(`fixed/${encodeURIComponent(fileName(p))}`, { method: 'PUT', body: p.blob }); p.saved = true; };
+  if (CONFIG.storage) {
+    for (const b of [el.folderAdd, el.folderSave, el.folderSaveAll]) b.hidden = false;
+    document.querySelectorAll('[data-privacy]').forEach((n) => { n.textContent = 'Photos are cleaned in this browser. Only what you save to the folder is sent, and only to this server.'; });
+    el.folderAdd.onclick = () => saving(el.folderAdd, async () => {
+      const { photos, fixed } = await (await api('photos')).json();
+      // A photo is done when the folder has its result: NAME-fixed, or NAME-1-fixed for a scan with several prints,
+      // unless that number belongs to another photo (NAME-1.jpg).
+      const names = new Set(photos.map((n) => baseName(n).toLowerCase())), results = fixed.map((n) => n.toLowerCase());
+      const done = (n) => {
+        const b = baseName(n).toLowerCase();
+        return results.some((f) => { const m = f.startsWith(b) && f.slice(b.length).match(/^(-\d+)?-fixed/); return m && !(m[1] && names.has(b + m[1])); });
+      };
+      const open = new Set(STATE.srcs.map((s) => s.inFolder)), fresh = photos.filter((n) => !open.has(n) && !done(n));
+      const old = photos.filter(done).length;
+      if (fresh.length) addSources(fresh.map((n) => ({ name: n, inFolder: n })));
+      toast(`${fresh.length ? `Added ${fresh.length === 1 ? 'one photo' : `${fresh.length} photos`} from the folder.` : 'No new photos in the folder.'}${old ? ` ${old} already ${old === 1 ? 'has' : 'have'} a result in "fixed".` : ''}`, 6000);
+    }).finally(() => { el.folderAdd.disabled = false; });
+    el.folderSave.onclick = () => { const p = cur(); if (p) saving(el.folderSave, async () => { await ensure(p); if (STATE.prints.includes(p)) { await toFolder(p); toast('Saved to the folder.'); } }); };
+    el.folderSaveAll.onclick = () => saving(el.folderSaveAll, async () => {
+      const text = el.folderSaveAll.textContent;
+      try { const list = await prepareAll(el.folderSaveAll); for (const p of list) await toFolder(p); toast(`Saved ${list.length === 1 ? 'one photo' : `${list.length} photos`} to the folder.`); }
+      finally { el.folderSaveAll.textContent = text; }
+    });
+  }
+
   // ---------------------------------------------------------------- combining shots (glare)
-  // Combine shots: the ticked photos are decoded at up to 3200 px and merged by one engine into a new photo
-  $('#mergeBtn').onclick = async () => {
-    const chosen = STATE.srcs.filter((s) => s.checked && s.status !== 'error').slice(0, 5);
-    if (chosen.length < 2) return;
-    const id = uid(), name = `Combined from ${chosen.length} shots`;
-    const src = { id, name, file: null, status: 'working', mode: 'auto', settings: { ...STATE.defaults }, checked: false };
-    STATE.srcs.push(src); chosen.forEach((s) => { s.checked = false; }); renderStrip(); setBusy();
+  // Combine shots: the ticked photos become one new photo in the queue; an engine merges them first, then cleans it
+  $('#mergeBtn').onclick = () => {
+    const shots = STATE.srcs.filter((s) => s.checked && s.status !== 'error').slice(0, 5);
+    if (shots.length < 2) return;
+    shots.forEach((s) => { s.checked = false; });
+    addSources([{ name: `Combined from ${shots.length} shots`, shots }]);
     toast('Lining up the shots and keeping the glare-free parts of each.');
-    try {
-      const decoded = [];
-      for (const s of chosen) decoded.push((await decode(s.file, 3200)).img);
-      let k = engines.findIndex((e) => e && e.ready && !e.job); if (k < 0) k = engines.findIndex((e) => e && e.ready);
-      if (k < 0) throw new Error('The image engine is still starting. Try again in a moment.');
-      const eng = engines[k]; eng.job = id; src.engine = k;
-      try { await new Promise((resolve) => { src.done = resolve; post(k, { t: 'merge', id, imgs: decoded, settingsAll: src.settings, opts: opts() }, decoded.map((d) => d.buffer)); }); }
-      finally { if (engines[k] === eng) eng.job = null; pump(); }
-      if (src.mergeNotes) { const skipped = src.mergeNotes.filter((n) => /skipped|unreliable/.test(n)); if (skipped.length) toast(skipped.join(' '), 7000); }
-    } catch (err) { failSource(src, err); }
-    setBusy();
   };
 
   // ---------------------------------------------------------------- input: picker, drop, paste, keys
@@ -842,7 +1002,26 @@
   window.addEventListener('dragenter', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) { dragDepth++; el.drop.classList.add('on'); e.preventDefault(); } });
   window.addEventListener('dragover', (e) => { if (el.drop.classList.contains('on')) e.preventDefault(); });
   window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) el.drop.classList.remove('on'); });
-  window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; el.drop.classList.remove('on'); if (e.dataTransfer) addFiles(e.dataTransfer.files); });
+  window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; el.drop.classList.remove('on'); if (e.dataTransfer) droppedFiles(e.dataTransfer).then(addFiles, () => toast('That folder could not be read.')); });
+  /** The files of a drop; folders are opened, with everything inside them, in name order. */
+  async function droppedFiles(dt) {
+    const files = Array.from(dt.files), entries = Array.from(dt.items || []).map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+    if (!entries.some((e) => e.isDirectory)) return files;
+    const out = [];
+    const walk = async (e) => {
+      if (e.name.startsWith('.')) return;                                      // .DS_Store and the like
+      if (e.isFile) { out.push(await new Promise((ok, no) => e.file(ok, no))); return; }
+      const reader = e.createReader(), inside = [];
+      for (;;) {                                                               // a reader hands out about 100 at a time
+        const some = await new Promise((ok, no) => reader.readEntries(ok, no));
+        if (!some.length) break;
+        inside.push(...some);
+      }
+      for (const x of inside.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))) await walk(x);
+    };
+    for (const e of entries) await walk(e);
+    return out;
+  }
   // paste photos from the clipboard
   window.addEventListener('paste', (e) => { const files = Array.from((e.clipboardData && e.clipboardData.files) || []); if (files.length) addFiles(files); });
   // arrow keys step through the strip
@@ -852,11 +1031,14 @@
     if (STATE.prints[j]) { select(STATE.prints[j].id); const b = el.strip.querySelector('[aria-current=true]'); if (b) b.focus(); e.preventDefault(); }
   });
 
+  // leaving the page loses results that were not saved: let the browser ask first
+  window.addEventListener('beforeunload', (e) => { if (STATE.prints.some((p) => !p.saved && !srcOf(p).sample)) { e.preventDefault(); e.returnValue = ''; } });
+
   // ---------------------------------------------------------------- start
   // restore preferences, build the controls and start the first engine
-  loadPrefs(); el.fmt.value = STATE.fmt; buildSliders(); renderStrip(); refreshEmpty();
+  loadPrefs(); el.fmt.value = STATE.fmt; $('#maxSide').textContent = MAX_SIDE; buildSliders(); select(null);
   if (matchMedia('(min-width: 961px)').matches) $('#fine').open = true;   // adjustments in view on larger screens
-  try { startEngine(0); } catch (err) { showEmpty('The image engine failed to start', String(err.message || err)); }
+  startEngine(0);
   // Optional host integration: inside a host page that offers a downloads service (Claude's artifact viewer does),
   // files are saved through it. In a normal browser window.claude is undefined and downloads work as usual.
   if (window.claude && typeof window.claude.use === 'function') {
