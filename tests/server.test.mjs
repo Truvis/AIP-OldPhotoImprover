@@ -14,14 +14,14 @@ const JPEG = Buffer.concat([Buffer.from('ffd8ffe000104a464946', 'hex'), Buffer.a
 const PNG = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(100)]);
 const running = [];
 
-/** Starts a server on a free port; resolves with {url, port, stop} or, when it refuses to start, {error}. */
+/** Starts a server on a free port (its address is spelled out: localhost can mean ::1, where nothing listens); resolves with {url, port, stop} or, when it refuses to start, {error}. */
 function start(env) {
   const child = spawn(process.execPath, [SERVER], { env: { ...process.env, PORT: '0', FIXER_STORAGE: '', FIXER_HOST: '', ...env } });
   running.push(child);
   return new Promise((resolve) => {
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
-    child.stdout.on('data', (d) => { const m = String(d).match(/localhost:(\d+)/); if (m) resolve({ child, port: +m[1], url: `http://localhost:${m[1]}/` }); });
+    child.stdout.on('data', (d) => { const m = String(d).match(/localhost:(\d+)/); if (m) resolve({ child, port: +m[1], url: `http://127.0.0.1:${m[1]}/` }); });
     child.on('exit', (code) => resolve({ code, error: err }));
   });
 }
