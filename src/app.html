@@ -10,8 +10,8 @@
 <meta charset="utf-8">
 <!-- Browser-enforced privacy: this policy lets the page connect to nothing at all (data: is the engine's own embedded
      binary), so photos cannot leave it. The build fills in the hashes of the scripts below. unsafe-eval is for OpenCV.js.
-     server.mjs adds 'self' to connect-src only when its photo folder is on. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src {{SCRIPT_HASHES}} 'unsafe-eval'; worker-src blob: 'self'; connect-src data:; img-src 'self' data: blob:; font-src data:; style-src 'unsafe-inline'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+     server.mjs adds 'self' to connect-src only when its photo folder is on. child-src is worker-src for Safari before 15.5. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src {{SCRIPT_HASHES}} 'unsafe-eval'; worker-src blob: 'self'; child-src blob: 'self'; frame-src 'none'; connect-src data:; img-src 'self' data: blob:; font-src data:; style-src 'unsafe-inline'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fixer: old photo cleanup</title>
 <!-- What the app is, for search results, browser tabs and home screens. -->
@@ -102,12 +102,12 @@ h1{font-size:40px;line-height:1.05;margin:0;font-weight:760;letter-spacing:-.01e
 .develop{animation:develop .9s ease-out}
 @keyframes develop{from{filter:brightness(1.9) contrast(.35) saturate(0)}to{filter:none}}
 /* empty-state message, and the thin progress bar along the top of the stage */
-.overlay{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;pointer-events:none}
+.overlay{position:absolute;top:0;right:0;bottom:0;left:0;display:grid;place-items:center;text-align:center;padding:24px;pointer-events:none}
 .overlay p{margin:0;max-width:40ch;color:var(--dim)}
 .overlay strong{display:block;font-size:22px;color:var(--cream);font-weight:650;margin-bottom:6px}
 .busy{position:absolute;left:0;right:0;top:0;height:3px;overflow:hidden;opacity:0;transition:opacity .2s}
 .busy.on{opacity:1}
-.busy::before{content:'';position:absolute;inset:0;width:35%;background:var(--cream);animation:slide 1.1s ease-in-out infinite}
+.busy::before{content:'';position:absolute;top:0;bottom:0;left:0;width:35%;background:var(--cream);animation:slide 1.1s ease-in-out infinite}
 @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
 /* handwritten caption under the print, notes, and the crop and spot tool rows */
 .caption{font-family:Caveat,'Segoe Print','Bradley Hand',cursive;font-size:28px;line-height:1.15;margin:14px 0 0;text-align:center;color:var(--cream);overflow-wrap:anywhere}
@@ -150,8 +150,10 @@ details ul{margin:6px 0 0;padding-left:18px}
 .album{padding:4px 0 20px}
 .album-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
 .album-head h2{font-size:17px;margin:0;font-weight:680}
-.strip{display:flex;gap:26px;overflow-x:auto;scroll-snap-type:x proximity;padding:18px 6px 10px;list-style:none;margin:0}
-.strip li{flex:none;scroll-snap-align:start;display:flex;flex-direction:column;align-items:center;gap:6px;width:150px}
+.strip{display:flex;gap:26px;overflow-x:auto;padding:18px 6px 10px;list-style:none;margin:0}
+/* tiles out of sight are not laid out, which keeps albums of hundreds quick; that also clips a tile to its box, so the
+   box has 8px to spare for the selection outline */
+.strip li{flex:none;display:flex;flex-direction:column;align-items:center;gap:6px;width:166px;padding:8px;margin:-8px;content-visibility:auto;contain-intrinsic-size:166px 210px}
 .thumb{position:relative;display:grid;place-items:center;width:150px;height:116px;border:0;background:transparent;padding:0;cursor:pointer}
 .thumb img{max-width:132px;max-height:104px;display:block;box-shadow:0 6px 16px rgba(0,0,0,.5);background:#efe8d6}
 .thumb .c{position:absolute;width:13px;height:13px;background:linear-gradient(135deg,var(--corner-a),var(--corner-b))}
@@ -167,7 +169,7 @@ details ul{margin:6px 0 0;padding-left:18px}
 .mergebar.on{display:flex}
 .mergebar span{color:var(--dim)}
 /* ---- drop target over the whole page while files are dragged in, and the message toast */
-.drop{position:fixed;inset:0;background:rgba(20,18,16,.82);display:none;place-items:center;z-index:20;font-size:24px}
+.drop{position:fixed;top:0;right:0;bottom:0;left:0;background:rgba(20,18,16,.82);display:none;place-items:center;z-index:20;font-size:24px}
 .drop.on{display:grid}
 .drop div{border:2px dashed var(--cream);padding:40px 56px;border-radius:4px;font-family:Caveat,cursive;font-size:34px}
 .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--cream);color:#262320;padding:10px 16px;border-radius:3px;max-width:min(92vw,560px);z-index:30;display:none;font-weight:560}
@@ -224,6 +226,7 @@ details ul{margin:6px 0 0;padding-left:18px}
       </figure>
       <div class="overlay" id="empty">
         <p><strong id="emptyTitle">Loading the image engine</strong><span id="emptyText">This takes a few seconds the first time.</span></p>
+        <noscript><p><strong>Fixer needs JavaScript</strong>Turn it on for this page. Everything runs on your own device.</p></noscript>
       </div>
       <div class="busy" id="busy" aria-hidden="true"></div>
     </div>
@@ -350,12 +353,34 @@ details ul{margin:6px 0 0;padding-left:18px}
 <script type="text/plain" id="engine-src">{{ENGINE}}</script>
 <!-- The sample print shown on first start (a base64 JPEG). -->
 <script type="text/plain" id="demo-src">{{DEMO}}</script>
-<!-- TIFF support: pako (inflate) must load before UTIF.js, which picks it up as self.pako. -->
-<script>
+<!-- pako unpacks the engine, and TIFF files. The TIFF decoder (UTIF.js and tiff.js) is kept as text: app.js starts it with
+     pako in a Web Worker for each TIFF. -->
+<script id="pako">
 {{PAKO}}
 </script>
+<script type="text/plain" id="tiff-src">{{TIFF}}</script>
+<!-- Browser check, before the app. It is written in old JavaScript on purpose, so that a browser too old to read the app
+     still says what is wrong instead of loading for ever. app.js does not start when data-missing is set, and sets
+     data-started once it runs; an error before that is shown too. -->
 <script>
-{{UTIF}}
+(function () {
+  var root = document.documentElement, missing = [], title = document.getElementById('emptyTitle'), text = document.getElementById('emptyText');
+  // the oldest that pass tests/browsers
+  var use = 'Fixer needs Chrome or Edge 81, Firefox 77, Safari 14.1, or newer';
+  window.addEventListener('error', function (e) {
+    if (root.getAttribute('data-started') || root.getAttribute('data-missing')) return;
+    title.textContent = 'Fixer could not start in this browser';
+    text.textContent = use + '.' + (/script error/i.test(e.message || 'script error') ? '' : ' (' + e.message + ')');   // hidden from disk
+  });
+  if (typeof WebAssembly !== 'object') missing.push('WebAssembly');
+  if (typeof Worker !== 'function') missing.push('Web Workers');
+  if (typeof ResizeObserver !== 'function' || typeof PointerEvent !== 'function' || !Blob.prototype.arrayBuffer) missing.push('current page features');
+  try { new Function('a', 'const { b, ...c } = a ?? {}; return c?.d;'); } catch (e) { missing.push('current JavaScript'); }
+  if (!missing.length) return;
+  root.setAttribute('data-missing', missing.join(', '));
+  title.textContent = 'This browser cannot run Fixer';
+  text.textContent = 'It lacks ' + missing.join(', ') + '. ' + use + (missing[0] === 'WebAssembly' ? ', and on an iPhone or iPad turn Lockdown Mode off for this page.' : '.');
+})();
 </script>
 <!-- The interface. -->
 <script>

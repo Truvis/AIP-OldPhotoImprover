@@ -19,14 +19,15 @@
  *   GET api/photos          {photos: names in the folder, fixed: names in its "fixed" subfolder}
  *   GET api/photos/NAME     one photo
  *   PUT api/fixed/NAME      saves a result (JPEG or PNG) in "fixed"; an existing file is never replaced, the new one
- *                           gets a number instead. Answers {name}.
+ *                           gets a number instead. Answers {name}. An upload is a hidden .part file until it is whole,
+ *                           at most 8 run at once, and none starts when the disk has under 1 GB free.
  * There is no way to change or delete anything through it. There are no accounts either: whoever can reach the port can
  * see the folder's photos, so keep it on localhost or put a signing-in proxy in front (README, Docker). Other web sites
  * are kept out by the browser (no CORS headers, same-origin resource policy) and by the Host check, which stops a site
  * that points its own name at this server (DNS rebinding). */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, readFileSync, readdirSync } from 'node:fs';
-import { access, mkdir, open, readdir, unlink } from 'node:fs/promises';
+import { access, mkdir, open, readdir, rename, statfs, unlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -38,7 +39,7 @@ const env = process.env, HERE = dirname(fileURLToPath(import.meta.url)), SITE = 
 const PORT = Number(env.PORT || 8080), HOST = env.HOST || '127.0.0.1';
 const STORAGE = env.FIXER_STORAGE ? resolve(env.FIXER_STORAGE) : '', FIXED = STORAGE && join(STORAGE, 'fixed');
 const HOSTS = new Set(['localhost', ...(env.FIXER_HOST || '').toLowerCase().split(',').map((h) => h.trim()).filter(Boolean)]);
-const MAX_BYTES = (Number(env.FIXER_MAX_MB) || 200) * 1048576;
+const MAX_BYTES = (Number(env.FIXER_MAX_MB) || 200) * 1048576, MAX_UPLOADS = 8, KEEP_FREE = 1e9;
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.webmanifest': 'application/manifest+json',
@@ -46,6 +47,7 @@ const TYPES = {
 };
 const PHOTO = /\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|avif)$/i, RESULT = /\.(jpe?g|png)$/i;
 const HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin' };
+const PART = /^\.[0-9a-f-]{36}\.part$/;      // an upload under way
 
 // stops with one readable line instead of a stack trace
 const stop = (message) => { console.error(`fixer: ${message}`); process.exit(1); };
@@ -79,7 +81,7 @@ function loadSite() {
 
 function sendFile(req, res, file) {
   const headers = { ...HEADERS, 'Content-Type': file.type, 'Cache-Control': 'no-cache', ETag: file.etag, Vary: 'Accept-Encoding' };
-  if (file.type.startsWith('text/html')) headers['Content-Security-Policy'] = "frame-ancestors 'none'";   // the page's own policy cannot say this
+  if (file.type.startsWith('text/html')) headers['Content-Security-Policy'] = "frame-ancestors 'none'";       // the page's own policy cannot say this
   if (req.headers['if-none-match'] === file.etag) { res.writeHead(304, headers).end(); return; }
   const zipped = file.gzip && /\bgzip\b/.test(req.headers['accept-encoding'] || ''), body = zipped ? file.gzip : file.body;
   if (zipped) headers['Content-Encoding'] = 'gzip';
@@ -91,8 +93,8 @@ function sendFile(req, res, file) {
 const refuse = (status, message) => Object.assign(new Error(message), { status });
 // a file name, never a path or a hidden file; names for new files must also be valid on every system
 const plain = (n, strict) => !!n && !n.startsWith('.') && !/[\x00-\x1f\\/]/.test(n) && !(strict && /[:*?"<>|]/.test(n));
-const names = async (dir, kind) => (await readdir(dir, { withFileTypes: true })).filter((e) => e.isFile() && plain(e.name) && kind.test(e.name)).map((e) => e.name)
-  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+const byName = new Intl.Collator(undefined, { numeric: true }).compare;
+const names = async (dir, kind) => (await readdir(dir, { withFileTypes: true })).filter((e) => e.isFile() && plain(e.name) && kind.test(e.name)).map((e) => e.name).sort(byName);
 
 async function sendPhoto(req, res, name) {
   // no symbolic links (they could lead out of the folder), and no waiting on pipes or devices
@@ -105,31 +107,38 @@ async function sendPhoto(req, res, name) {
   } finally { await file.close(); }
 }
 
+let uploads = 0;
 async function savePhoto(req, name) {
-  if (Number(req.headers['content-length']) > MAX_BYTES) throw refuse(413, `This file is larger than the server accepts (${MAX_BYTES / 1048576} MB).`);
-  const dot = name.lastIndexOf('.');
-  let file, saved;
-  for (let k = 1; !file; k++) {
-    saved = k === 1 ? name : `${name.slice(0, dot)}-${k}${name.slice(dot)}`;
-    // wx: create, and fail if the name is taken
-    try { file = await open(join(FIXED, saved), 'wx', 0o644); } catch (e) { if (e.code !== 'EEXIST' || k > 9999) throw e; }
-  }
+  const tooLarge = () => refuse(413, `This file is larger than the server accepts (${MAX_BYTES / 1048576} MB).`);
+  if (Number(req.headers['content-length']) > MAX_BYTES) throw tooLarge();
+  if (uploads >= MAX_UPLOADS) throw refuse(503, 'The server is busy saving other files. Try again in a moment.');
+  uploads++;
+  req.setTimeout(20000, () => req.destroy());                   // an upload that goes silent gives its place back
+  const part = join(FIXED, `.${randomUUID()}.part`);
   try {
-    let size = 0, head = Buffer.alloc(0);
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > MAX_BYTES) throw refuse(413, `This file is larger than the server accepts (${MAX_BYTES / 1048576} MB).`);
-      if (head.length < 4) head = Buffer.concat([head, chunk.subarray(0, 4)]);
-      await file.appendFile(chunk);
+    const { bavail, bsize } = await statfs(FIXED);
+    if (bavail * bsize < KEEP_FREE + MAX_BYTES) throw refuse(507, 'The folder is almost full.');
+    const file = await open(part, 'wx', 0o644);
+    try {
+      let size = 0, head = Buffer.alloc(0);
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_BYTES) throw tooLarge();
+        if (head.length < 4) head = Buffer.concat([head, chunk.subarray(0, 4)]);
+        await file.appendFile(chunk);
+      }
+      if (!['ffd8ff', '89504e'].includes(head.toString('hex', 0, 3))) throw refuse(415, 'Only JPEG and PNG pictures can be saved.');
+    } finally { await file.close(); }
+    // take a free name first (wx: fails when it exists), then move the whole file onto that empty one in a single step
+    const dot = name.lastIndexOf('.');
+    for (let k = 1; ; k++) {
+      const saved = k === 1 ? name : `${name.slice(0, dot)}-${k}${name.slice(dot)}`;
+      try { await (await open(join(FIXED, saved), 'wx', 0o644)).close(); } catch (e) { if (e.code === 'EEXIST' && k < 10000) continue; throw e; }
+      await rename(part, join(FIXED, saved));
+      console.log(`saved ${JSON.stringify(saved)}`);
+      return saved;
     }
-    if (!['ffd8ff', '89504e'].includes(head.toString('hex', 0, 3))) throw refuse(415, 'Only JPEG and PNG pictures can be saved.');
-    await file.close();
-  } catch (e) {
-    await file.close().catch(() => {}); await unlink(join(FIXED, saved)).catch(() => {});   // never leave half a file
-    throw e;
-  }
-  console.log(`saved ${JSON.stringify(saved)}`);
-  return saved;
+  } finally { uploads--; await unlink(part).catch(() => {}); }      // nothing is left of an upload that failed
 }
 
 async function api(req, res, path) {
@@ -157,6 +166,7 @@ const server = createServer(async (req, res) => {
     if (!file) throw refuse(404, 'Not found.');
     sendFile(req, res, file);
   } catch (e) {
+    if (req.destroyed && !req.complete || res.destroyed) { res.destroy(); return; }          // the visitor has gone
     const [status, message] = e.status ? [e.status, e.message] : DISK[e.code] || [500, 'Something went wrong on the server.'];
     if (status >= 500) console.error(`${req.method} failed:`, e.message);
     if (res.headersSent) { res.destroy(); return; }
@@ -167,7 +177,10 @@ const server = createServer(async (req, res) => {
 
 loadSite();
 if (STORAGE) {
-  try { await mkdir(FIXED, { recursive: true }); await access(FIXED, constants.W_OK); await readdir(STORAGE); }
+  try {
+    await mkdir(FIXED, { recursive: true }); await access(FIXED, constants.W_OK); await readdir(STORAGE);
+    for (const n of await readdir(FIXED)) if (PART.test(n)) await unlink(join(FIXED, n));    // uploads cut off by a stop
+  }
   catch (e) { stop(`cannot use the photo folder ${STORAGE}: ${e.message}. It must be writable by user ${process.getuid?.() ?? 'running this server'}.`); }
 }
 server.on('error', (e) => stop(e.message));

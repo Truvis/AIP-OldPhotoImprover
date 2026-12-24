@@ -91,9 +91,9 @@ const parts = {
   CONFIG: config,
   ENGINE: Buffer.from(engine).toString('base64'),
   DEMO: b64('assets/demo.jpg'),
-  // TIFF support: pako's inflate (MIT and Zlib) must load before UTIF.js (MIT), which picks it up as self.pako
+  // pako's inflate (MIT and Zlib) unpacks the engine; the TIFF worker is pako again, then UTIF.js (MIT), then tiff.js
   PAKO: mod('pako/dist/pako_inflate.min.js'),
-  UTIF: mod('utif/UTIF.js'),
+  TIFF: [mod('utif/UTIF.js'), text('src/tiff.js')].join('\n;\n'),
   APP: DEBUG ? debugApp(text('src/app.js')) : text('src/app.js'),
 };
 
@@ -119,7 +119,7 @@ function page(site) {
   const unused = Object.keys(parts).filter((k) => !used.has(k));
   if (unused.length) throw new Error(`src/app.html is missing placeholders for: ${unused.join(', ')}`);
   // the content security policy names each script by its hash, so no other script can run in the page
-  const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`);
+  const hashes = [...html.matchAll(/<script(?: id="\w+")?>([\s\S]*?)<\/script>/g)].map((m) => `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`);
   return html.replace('{{SCRIPT_HASHES}}', hashes.join(' '));
 }
 

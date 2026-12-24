@@ -14,7 +14,8 @@ brings back faded colour and tone. Everything runs on your own device; photos ar
 
 **Contents:** [What it does](#what-it-does) · [Use it](#use-it) · [The app](#the-app) · [How it works](#how-it-works) ·
 [Why each step works](#why-each-step-works) · [Samples](#samples) · [How well it works](#how-well-it-works) ·
-[Limits](#limits) · [Speed and memory](#speed-and-memory) · [Privacy](#privacy) · [Build from source](#build-from-source) · [Tests](#tests) ·
+[Limits](#limits) · [Browsers](#browsers) · [Speed and memory](#speed-and-memory) · [Privacy](#privacy) ·
+[Security](#security) · [Build from source](#build-from-source) · [Tests](#tests) ·
 [Where the pictures come from](#where-the-pictures-come-from) · [Licence](#licence)
 
 Every picture in this README was made by running the app's own pipeline on synthetic test photos built from
@@ -32,7 +33,7 @@ found. [Where the pictures come from](#where-the-pictures-come-from) explains ho
 - **Evens out lighting** in phone photos and removes **newspaper halftone dots**.
 - **Combines shots** of a glossy print taken at slightly different angles to remove glare.
 - **Turns film negatives**, colour and black-and-white, into positives.
-- Opens JPEG, PNG, WebP, GIF, AVIF and TIFF (8 and 16 bit, all common compressions), and HEIC in Safari.
+- Opens JPEG, PNG, WebP, GIF, AVIF and TIFF (8 and 16 bit, all common compressions), and HEIC in Safari 17 or newer.
 - **Turns** sideways pictures upright with the Rotate button.
 - Takes single photos, whole folders dropped on the page, or a folder on your server; saves JPEG or PNG, one at a time,
   all as a zip, or back into that folder.
@@ -348,9 +349,33 @@ toning, no border crop), because the ground truth is neutral and keeps each prin
 - **Halftone removal** leaves a faint trace of the screen in flat, light areas, visible when zoomed in.
 - **Clean colour prints** are not always left exactly as they were: in the corpus two of them move by 2.5 and 2.8 in
   colour difference. Most of that is the **Local contrast** slider's work: at 0 they move by 1.1 and 1.0.
-- **HEIC** photos open only where the browser can decode them, which today is Safari.
+- **HEIC** photos open only where the browser can decode them, which today is [Safari](#browsers).
 - The test corpus is synthetic. It is built to be hard (two fading models, many backgrounds, real public-domain
   pictures), but real damage varies more than any simulator.
+
+## Browsers
+
+| Browser | Oldest that works | Tested |
+| --- | --- | --- |
+| Chrome, Edge and others built on Chromium | 81 (April 2020) | Chromium 81, 84, 87, 94, 113, 131 and current |
+| Firefox | 77 (June 2020) | 77, 78, 91, 112, 132 and current |
+| Safari, and every browser on iPhone and iPad | 14.1 (iOS 14.5, April 2021) | WebKit 14.1, 15.0, 15.4, 16.4, 17.4, 18.2 and current |
+
+These are measured, not looked up: [`tests/browsers/run.sh`](tests/browsers/run.sh) runs each of those versions in a
+container and has it clean the sample, a phone photo, a PNG and a TIFF, turn a picture, compare and save. Chromium 79 and
+Firefox 72, tested as well, are told what they lack. Chrome 80 and Firefox 74 to 76 run the app but show phone photos
+lying on their side; Rotate puts that right. WebKit is Safari's engine, run on Linux: it is close to Safari, but not
+Safari itself.
+
+Needed everywhere: JavaScript and WebAssembly (on an iPhone or iPad, Lockdown Mode turns it off), and about 1 GB of free
+memory for 12 megapixel photos. Two picture formats need more; these are from
+[MDN's compatibility data](https://github.com/mdn/browser-compat-data) and [WebKit](https://webkit.org/blog/14445/), not
+measured here:
+
+| | Chrome, Edge | Firefox | Safari |
+| --- | --- | --- | --- |
+| HEIC photos | no | no | 17 |
+| AVIF pictures | 85 | 93 | 16.4 (16.1 on iPhone and iPad) |
 
 ## Speed and memory
 
@@ -378,6 +403,27 @@ both halves: that the page and its engines ask for nothing, and that the browser
 out. The one exception is the container's [photo folder](#with-docker): when it is on, the page may talk to its own
 server, and says so at the top.
 
+## Security
+
+What could go wrong, and what stops it. The tests attack all of it except the 1 GB disk reserve, the 300 megapixel limit
+for formats the browser unpacks itself, and the build.
+
+| Where from | Threat | What stops it |
+| --- | --- | --- |
+| A picture from a stranger | A TIFF made to hang the page or fill its memory | [`src/tiff.js`](src/tiff.js) reads the file's structure itself, checks every offset and size against the file, and runs in a worker that is stopped after a time limit. 2,000 randomly damaged files are tried on every test run, and more with `FUZZ=20000` |
+| | A small file that unpacks to an enormous picture | Refused above 300 megapixels, before the pixels are unpacked |
+| | Markup in a file name | Names are only ever shown as text |
+| The page itself | Code or a dependency that sends photos away | The [content security policy](#privacy): no connections, no foreign scripts |
+| | The finished file tells where the original was taken | It is a new file without the original's metadata: no place, camera or date |
+| Another web site | Reading the photo folder, saving into it, framing the page | No CORS headers, a same-origin resource policy, `frame-ancestors 'none'`, and a check of the host name against DNS rebinding |
+| The network, with the [photo folder](#with-docker) on | Leaving the folder, replacing or deleting files | File names only, never paths; no links followed; the server cannot overwrite or delete |
+| | Filling the disk, half files that look finished | At most 8 uploads at once, each limited in size and dropped after 20 silent seconds; none below 1 GB of free space; an upload appears only when it is whole |
+| | **Anyone who can reach the port sees the photos** | Nothing in Fixer: it has no accounts. It listens on localhost unless you change that; put a signing-in proxy in front |
+| The build | A changed dependency | Versions and checksums pinned in `package-lock.json`. The bundled OpenCV.js is the [official 4.12.0 file](https://docs.opencv.org/4.12.0/opencv.js) plus the packager's published one-word patch, compared byte for byte |
+
+OpenCV.js needs `unsafe-eval` in the page's policy. That allows code the page already runs to make more code; it does not
+let in scripts from elsewhere.
+
 ## Build from source
 
 Needs [Node.js](https://nodejs.org/) 18.17 or newer. These commands are the same in bash, zsh, fish and PowerShell:
@@ -400,6 +446,7 @@ build` makes from `src/` and the pinned packages; rebuilding gives the same file
 | `src/app.js` | The interface: adding photos, the album strip, the views, the controls, saving, the engine pool |
 | `src/worker.js` | The engine worker: receives photos and settings, runs the pipeline, sends results back |
 | `src/pipeline.js` | The image pipeline; runs in the worker and, for the tests, in Node |
+| `src/tiff.js` | The TIFF decoder; runs in a worker of its own |
 | `src/sw.js` | The service worker, for offline use |
 | `fixer.config.json` | [Options](#options) for the page |
 | `server.mjs`, `Dockerfile`, `compose.yaml` | The server, with its optional photo folder, and the container |
@@ -434,7 +481,7 @@ Then, with the environment active (these commands are the same in every shell):
 
 ```
 python tests/make_corpus.py        # the synthetic photos and their ground truth, in tests/corpus/
-npm test                           # the pipeline's edge cases, the server, then every photo; results in tests/out/
+npm test                           # edge cases, damaged TIFFs, the server, then every photo; results in tests/out/
 python tests/score.py              # compares the results with the ground truth
 ```
 
@@ -445,7 +492,8 @@ versions encode it slightly differently; the author's reference run gave 5.15 af
 
 Browser tests drive the app in Chromium (set `CHROME` to use an installed Chrome instead). With `BROWSER=firefox` or
 `BROWSER=webkit` they use Firefox or WebKit, Safari's engine, after `python -m playwright install firefox webkit`; the
-suites pass in all three. Two checks need Chromium: finger swipes, and installing the app.
+suites pass in all three. Two checks need Chromium: finger swipes, and installing the app. `tests/browsers/run.sh` tries
+[old versions](#browsers) of all three.
 
 ```
 npm run build:debug                # the app with test hooks, in build/
@@ -456,7 +504,8 @@ python tests/e2e/controls.py       # crop, tone, brightness, a hand-set crop and
 python tests/e2e/spots.py          # the Spots tool and Undo
 python tests/e2e/negative.py       # film negatives
 python tests/e2e/engines.py        # one engine against two: identical results
-python tests/e2e/edge.py           # wrong moments and odd files: removals, crashes, folders, Rotate, touch
+python tests/e2e/edge.py           # wrong moments, odd and hostile files, Rotate, touch, keyboard
+python tests/e2e/monkey.py         # hundreds of random actions, then a check that all is in order
 npm run build
 python tests/e2e/webapp.py         # the built site: installable, works offline, clean from disk
 python tests/e2e/no_network.py     # the page never contacts another server, and the browser would not let it

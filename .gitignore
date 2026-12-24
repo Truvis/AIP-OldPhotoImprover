@@ -8,6 +8,7 @@ dist/
 tests/corpus/
 tests/out/
 tests/e2e/out/
+tests/browsers/cache/
 # Python
 __pycache__/
 *.pyc

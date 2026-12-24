@@ -15,7 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error, async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import Checks, corpus, errors, launch, serve, watch  # noqa: E402
@@ -24,6 +24,12 @@ from helpers import Checks, corpus, errors, launch, serve, watch  # noqa: E402
 DONE = """(n) => document.querySelectorAll('#strip .thumb img').length === n
   && [...document.querySelectorAll('#strip .state')].every((s) => s.textContent === '')
   && !document.querySelector('#busy').classList.contains('on')"""
+
+ELSEWHERE = """async (base) => {
+  const tag = (name, key, url) => new Promise((ok) => { const e = document.createElement(name); e.onload = () => ok('loaded'); e.onerror = () => ok('blocked'); e[key] = url; document.body.append(e); });
+  const put = (mode) => fetch(base + 'api/fixed/evil.jpg', { method: 'PUT', mode, body: new Uint8Array([255, 216, 255, 224]) }).then((r) => 'sent ' + r.status, () => 'blocked');
+  return { list: await fetch(base + 'api/photos').then((r) => r.text(), () => 'blocked'), image: await tag('img', 'src', base + 'api/photos/scan.png'), script: await tag('script', 'src', base + 'api/photos'), save: await put('cors') };
+}"""
 
 
 async def main():
@@ -71,6 +77,23 @@ async def main():
             await page.wait_for_function(DONE, arg=1, timeout=90000)
             c.ok('new one' in await page.text_content('#caption'), 'names with spaces and signs work', await page.text_content('#caption'))
             c.ok(not errors(logs), 'no console errors', '; '.join(errors(logs))[:200])
+
+            # another web site, open in the same browser, can neither read, save nor frame anything
+            other = await browser.new_page()
+            await other.route('http://elsewhere.test/', lambda r: r.fulfill(content_type='text/html', body='<body>'))
+            await other.goto('http://elsewhere.test/')
+            had, res = fixed(), await other.evaluate(ELSEWHERE, base)
+            await other.evaluate("(u) => { const f = document.createElement('iframe'); f.src = u; document.body.append(f); }", base)
+            await other.wait_for_timeout(1500)
+            res['frame'] = 'blocked'
+            for f in other.frames[1:]:
+                try:                               # Firefox does not answer for a frame that it refused to load
+                    if await asyncio.wait_for(f.query_selector('#addBtn'), 3):
+                        res['frame'] = 'loaded'
+                except (asyncio.TimeoutError, Error):
+                    pass
+            c.ok(set(res.values()) == {'blocked'} and fixed() == had, 'another web site cannot reach the folder or frame the page', str(res))
+            await other.close()
             if server:
                 server.terminate(); server.wait()
                 await page.click('#folderSave')

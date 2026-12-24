@@ -66,6 +66,9 @@ async def desktop(browser):
     # Fine-tune closed, "What was done to this photo" open, so the album and the list of fixes share one screen
     await page.evaluate("document.querySelector('#fine').open = false; document.querySelector('#done').open = true")
     await page.wait_for_timeout(1200)
+    # the whole page in view: the app does not draw album tiles that are out of sight
+    await page.set_viewport_size({'width': 1280, 'height': await page.evaluate('document.documentElement.scrollHeight')})
+    await page.wait_for_timeout(600)
     await shot(page, 'app-album.jpg', full=True)
 
     # Spots: the long scratch the automatic clean-up leaves on this print, removed with a few taps along it
