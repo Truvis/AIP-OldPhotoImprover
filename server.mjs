@@ -69,9 +69,10 @@ function loadSite() {
   // the service worker's cache is named after the page, so browsers also notice changed options
   const worker = read('sw.js').toString().replace(/'fixer-[0-9a-f]+'/, `'fixer-${sha(page)}'`);
 
-  for (const entry of readdirSync(SITE, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile() || entry.name.startsWith('.')) continue;
-    const name = join(entry.parentPath ?? entry.path, entry.name).slice(SITE.length + 1).split('\\').join('/');
+  // every file, as an address below the site (not readdir's own recursion: Node 18.17 gets the folders wrong)
+  const walk = (folder) => readdirSync(join(SITE, folder), { withFileTypes: true }).filter((e) => !e.name.startsWith('.'))
+    .flatMap((e) => (e.isDirectory() ? walk(`${folder}${e.name}/`) : [`${folder}${e.name}`]));
+  for (const name of walk('')) {
     const body = name === 'index.html' ? Buffer.from(page) : name === 'sw.js' ? Buffer.from(worker) : read(name);
     const type = TYPES[extname(name)] || 'application/octet-stream';
     files.set(`/${name}`, { body, gzip: /text|json|svg/.test(type) ? gzipSync(body) : null, type, etag: `"${sha(body)}"` });

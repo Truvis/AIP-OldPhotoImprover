@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const SERVER = fileURLToPath(new URL('../server.mjs', import.meta.url));
@@ -32,16 +32,13 @@ const raw = (port, text) => new Promise((resolve, reject) => {
 });
 const get = (port, path, host = 'localhost', more = '') => raw(port, `GET ${path} HTTP/1.1\r\nHost: ${host}\r\n${more}Connection: close\r\n\r\n`);
 
-let dir, plain, store;
-before(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'fixer-'));
-  for (const [n, d] of [['scan10.jpg', JPEG], ['scan2.JPG', JPEG], ['été 1.png', PNG], ['notes.txt', 'secret'], ['.hidden.jpg', JPEG]]) writeFileSync(join(dir, n), d);
-  writeFileSync(join(dir, '..', `${dir.split('/').pop()}-outside.jpg`), 'outside');
-  symlinkSync(join(dir, 'notes.txt'), join(dir, 'link.jpg'));
-  mkdirSync(join(dir, 'folder.jpg'));
-  [plain, store] = await Promise.all([start({}), start({ FIXER_STORAGE: dir, FIXER_HOST: 'photos.example.com', FIXER_MAX_MB: '1' })]);
-});
-after(() => { running.forEach((c) => c.kill()); rmSync(dir, { recursive: true }); rmSync(`${dir}-outside.jpg`); });
+// Set up here and taken down by the last test, not in hooks: Node 18 runs those before they are done or never.
+const dir = mkdtempSync(join(tmpdir(), 'fixer-'));
+for (const [n, d] of [['scan10.jpg', JPEG], ['scan2.JPG', JPEG], ['été 1.png', PNG], ['notes.txt', 'secret'], ['.hidden.jpg', JPEG]]) writeFileSync(join(dir, n), d);
+writeFileSync(`${dir}-outside.jpg`, 'outside');
+symlinkSync(join(dir, 'notes.txt'), join(dir, 'link.jpg'));
+mkdirSync(join(dir, 'folder.jpg'));
+const [plain, store] = await Promise.all([start({}), start({ FIXER_STORAGE: dir, FIXER_HOST: 'photos.example.com', FIXER_MAX_MB: '1' })]);
 const put = (name, body, more = {}) => fetch(`${store.url}api/fixed/${encodeURIComponent(name)}`, { method: 'PUT', body, ...more });
 const fixed = () => readdirSync(join(dir, 'fixed')).sort();
 
@@ -149,3 +146,5 @@ test('stops cleanly, and says so when the folder cannot be used', async () => {
   assert.strictEqual(bad.code, 1); assert.match(bad.error, /cannot use the photo folder/);
   assert.ok(existsSync(join(dir, 'notes.txt')));
 });
+
+test('take everything down', () => { running.forEach((c) => c.kill()); rmSync(dir, { recursive: true }); rmSync(`${dir}-outside.jpg`); });

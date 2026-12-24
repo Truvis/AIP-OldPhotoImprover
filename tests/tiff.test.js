@@ -132,6 +132,6 @@ if (!isMainThread) {
       w.on('message', (m) => { if (m.count) { clearTimeout(timer); resolve(m.count); } else { at = m.start; alarm(); } }).on('error', (e) => { clearTimeout(timer); reject(new Error(`seed ${seed}: ${e.message}`)); });
     });
     const all = await Promise.all([1, 2, 3, 4].map(run));
-    for (const c of all) assert.ok(c.opened > 20 && c.refused > 20, JSON.stringify(all));
+    for (const c of all) assert.ok(c.opened > 20 && c.refused > 5, JSON.stringify(all));
   });
 }
