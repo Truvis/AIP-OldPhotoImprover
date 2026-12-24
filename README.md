@@ -443,7 +443,9 @@ The scores in [How well it works](#how-well-it-works) come from this run with Py
 slightly further from the truth than they started). The corpus is generated with a fixed seed, but other library
 versions encode it slightly differently; the author's reference run gave 5.15 after, with PH09 and FB02 #2 failing.
 
-Browser tests drive the app in Chromium (set `CHROME` to use an installed Chrome instead):
+Browser tests drive the app in Chromium (set `CHROME` to use an installed Chrome instead). With `BROWSER=firefox` or
+`BROWSER=webkit` they use Firefox or WebKit, Safari's engine, after `python -m playwright install firefox webkit`; the
+suites pass in all three. Two checks need Chromium: finger swipes, and installing the app.
 
 ```
 npm run build:debug                # the app with test hooks, in build/
@@ -454,7 +456,7 @@ python tests/e2e/controls.py       # crop, tone, brightness, a hand-set crop and
 python tests/e2e/spots.py          # the Spots tool and Undo
 python tests/e2e/negative.py       # film negatives
 python tests/e2e/engines.py        # one engine against two: identical results
-python tests/e2e/edge.py           # wrong moments and odd files: removals, crashes, tiny pictures, folders, Rotate
+python tests/e2e/edge.py           # wrong moments and odd files: removals, crashes, folders, Rotate, touch
 npm run build
 python tests/e2e/webapp.py         # the built site: installable, works offline, clean from disk
 python tests/e2e/no_network.py     # the page never contacts another server, and the browser would not let it

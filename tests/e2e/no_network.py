@@ -2,9 +2,9 @@
 """Network test: the app (dist/fixer.html, and docs/index.html when hosted) must not contact any server.
 
 The page and its engine workers are watched while Fixer cleans the sample print and a photo, shows before and after,
-and saves a file. Every request Chromium makes for them is routed through this script and recorded. data: and blob:
-URLs are in-memory content (the embedded engine, fonts, sample and the worker code), never reach the network, and
-are not routed.
+and saves a file. Every request the browser makes for them is routed through this script and recorded. data: and blob:
+URLs are in-memory content (the embedded engine, fonts, sample and the worker code) and never reach the network, so
+they are let through and left out of the record.
 
   From disk (file://): the only request allowed is the page itself.
   Hosted (http://localhost): requests may only go to the same server, and only for files of the built site (the
@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import DOCS, STANDALONE, Checks, corpus, errors, launch, need, out_dir, serve, watch  # noqa: E402
+from helpers import BROWSER, DOCS, STANDALONE, Checks, corpus, errors, launch, need, out_dir, serve, watch  # noqa: E402
 
 PHOTO = 'PH01_cat_border_wood.png'
 CONTROLS = ('http://page-control.invalid/', 'http://worker-control.invalid/')
@@ -53,6 +53,9 @@ async def session(browser, url, allowed, c, label, out):
 
     async def route(r):
         req = r.request
+        if req.url.startswith(('blob:', 'data:')):
+            await r.continue_()
+            return
         seen.append((req.resource_type, req.url))
         if allowed(req.url):
             await r.continue_()
@@ -134,16 +137,20 @@ async def main():
     try:
         async with async_playwright() as p:
             browser = await launch(p)
-            reqs = await session(browser, page_file, lambda u: u == page_file, c, 'from disk', out)
-            c.ok([u for _, u in reqs] == [page_file], 'from disk: the page itself is the only request', f'{len(reqs)} request(s)')
+            if BROWSER == 'webkit':
+                print('  info  WebKit does not show requests from workers to the recorder, so only the policy is tested')
+            else:
+                reqs = await session(browser, page_file, lambda u: u == page_file, c, 'from disk', out)
+                # Firefox does not report the page itself when it comes from disk
+                c.ok([u for _, u in reqs] in ([page_file], []), 'from disk: nothing is requested but the page itself', f'{len(reqs)} request(s)')
 
-            def same_site(u):
-                parts = urlparse(u)
-                return f'{parts.scheme}://{parts.netloc}' == origin and parts.path in site_files
+                def same_site(u):
+                    parts = urlparse(u)
+                    return f'{parts.scheme}://{parts.netloc}' == origin and parts.path in site_files
 
-            reqs = await session(browser, origin + '/', same_site, c, 'hosted', out)
-            hosts = {urlparse(u).netloc for _, u in reqs}
-            c.ok(hosts <= {urlparse(base).netloc}, 'hosted: every request goes to the same server', ', '.join(sorted(hosts)))
+                reqs = await session(browser, origin + '/', same_site, c, 'hosted', out)
+                hosts = {urlparse(u).netloc for _, u in reqs}
+                c.ok(hosts <= {urlparse(base).netloc}, 'hosted: every request goes to the same server', ', '.join(sorted(hosts)))
             await policy(browser, page_file, c, 'from disk')
             await policy(browser, base, c, 'hosted')
             await browser.close()

@@ -926,10 +926,10 @@
         const key = JSON.stringify([region.quad, region.kind, region.source, !!region.partial, !!region.imageArea, EARLY.map((k) => st[k])]);
         let rect, border, halftone;
         if (!debug && this._point && this._point.key === key) {
-          ({ border, halftone } = this._point); info = structuredClone(this._point.info); rect = S(copyOf(this._point.mat));
+          ({ border, halftone } = this._point); info = JSON.parse(this._point.info); rect = S(copyOf(this._point.mat));
         } else {
           ({ rect, border, halftone } = this._early(region, st, info, S, debug));
-          if (!debug) { this.forget(); this._point = { key, mat: copyOf(rect), border, halftone, info: structuredClone(info) }; }
+          if (!debug) { this.forget(); this._point = { key, mat: copyOf(rect), border, halftone, info: JSON.stringify(info) }; }
         }
 
         let t = Date.now();

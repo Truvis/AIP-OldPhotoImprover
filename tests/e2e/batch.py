@@ -78,7 +78,8 @@ async def main():
         c.ok(len(z.namelist()) == n_prints and z.testzip() is None, 'Download all: one valid zip entry per print',
              f'{len(z.namelist())} entries for {n_prints} prints')
         await page.screenshot(path=str(out / 'strip.png'))
-        c.ok(not errors(logs), 'no console errors', '; '.join(errors(logs))[:200])
+        errs = [e for e in errors(logs) if 'Image corrupt or truncated' not in e]     # Firefox's note on the broken files
+        c.ok(not errs, 'no console errors', '; '.join(errs)[:200])
         restarts = [line for line in logs if 'restarted' in line]
         print(f'  info  engine restarts: {restarts or "none"}')
         await browser.close()

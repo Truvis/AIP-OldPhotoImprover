@@ -104,7 +104,7 @@
     return mobile || cores < 4 || (mem && mem < 8) ? 1 : cores < 8 ? 2 : 3;
   })();
   const engines = [];   // { w, ready, lastBeat, job: id of the photo it works on, settle: tells runOn the job is over }
-  // workerURL: promise of the engine code's address, made once; everReady: an engine has started at least once
+  // workerURL: address of the engine code, made once; everReady: an engine has started at least once
   let workerURL = null, everReady = false;
   // true once any engine can take work
   const anyReady = () => engines.some((e) => e && e.ready);
@@ -126,12 +126,9 @@
     for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
     return u8;
   }
-  /** Address of the engine code, unpacked once from the page (gzip, then base64; see scripts/build.mjs). */
-  async function engineURL() {
-    if (typeof DecompressionStream === 'undefined') throw new Error('This browser is too old. Fixer needs Chrome or Edge 80, Firefox 113, Safari 16.4 or newer.');
-    const code = await new Response(new Blob([blockBytes('engine-src')]).stream().pipeThrough(new DecompressionStream('gzip'))).blob();
-    return URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-  }
+  // Address of the engine code, unpacked from the page (gzip, then base64; see scripts/build.mjs). pako is here for TIFF
+  // files anyway, and unlike the browser's own DecompressionStream it also works in Safari before 16.4.
+  const engineURL = () => URL.createObjectURL(new Blob([pako.ungzip(blockBytes('engine-src'))], { type: 'text/javascript' }));
   // Why no engine can run, once that is certain; shown instead of the photo from then on.
   let startError = '';
   function cannotStart(why) { if (!anyReady()) { startError = why; refreshEmpty(); } }
@@ -139,17 +136,14 @@
   function startEngine(k) {
     const e = { w: null, ready: false, lastBeat: Date.now(), job: null, settle: null };
     engines[k] = e;
-    workerURL = workerURL || engineURL();
-    workerURL.then((url) => {
-      e.w = new Worker(url);
-      e.w.onmessage = (ev) => { if (engines[k] !== e) return; e.lastBeat = Date.now(); onWorker(ev, k); };
-      e.w.onerror = (ev) => {
-        if (engines[k] !== e) return;
-        console.error(ev);
-        if (!everReady) cannotStart('Your browser may block WebAssembly in this page. Try opening the file in a current Chrome, Edge, Firefox or Safari.');
-        else engineCrashed(k, 'stopped');
-      };
-    }).catch((err) => cannotStart(String(err.message || err)));
+    try { workerURL = workerURL || engineURL(); e.w = new Worker(workerURL); } catch (err) { cannotStart(String(err.message || err)); return; }
+    e.w.onmessage = (ev) => { if (engines[k] !== e) return; e.lastBeat = Date.now(); onWorker(ev, k); };
+    e.w.onerror = (ev) => {
+      if (engines[k] !== e) return;
+      console.error(ev);
+      if (!everReady) cannotStart('Your browser may block WebAssembly in this page. Try opening the file in a current Chrome, Edge, Firefox or Safari.');
+      else engineCrashed(k, 'stopped');
+    };
   }
   // send a message to engine k, transferring buffers instead of copying them
   const post = (k, msg, transfer) => engines[k].w.postMessage(msg, transfer || []);
@@ -683,7 +677,7 @@
     const p = cur(); const c = el.canvas, ctx = c.getContext('2d');
     el.croptools.classList.toggle('on', !!p && STATE.view === 'crop');
     el.spottools.classList.toggle('on', !!p && STATE.view === 'spots');
-    el.canvas.classList.toggle('spotting', !!p && STATE.view === 'spots');
+    el.canvas.dataset.view = STATE.view;          // sets the cursor, and what a finger does (app.html)
     const ns = p && p.settings.spots ? p.settings.spots.length : 0;
     el.spotUndo.disabled = !ns; el.spotClear.disabled = !ns;
     if (!p) return;
